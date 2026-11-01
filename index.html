@@ -375,8 +375,6 @@
             0%,100% { box-shadow: 0 0 0 0 rgba(139,90,60,0.35); }
             50%     { box-shadow: 0 0 0 16px rgba(139,90,60,0); }
         }
-        /* Compact call bar — just a button now; tap opens #callWindowOverlay for
-           video/self-view/controls. The call itself keeps running while this is closed. */
         .call-active-bar {
             display: none; align-items: center; justify-content: center;
             padding: 8px 16px; background: var(--secondary-bg);
@@ -391,7 +389,7 @@
         .call-volume-wrap { display: flex; align-items: center; gap: 4px; font-size: 14px; opacity: 0.8; }
         .call-volume-wrap input[type=range] { width: 80px; accent-color: var(--primary-color); cursor: pointer; }
 
-        /* ── Call window: video, self-view PIP, and every call control ── */
+        /* ── Call window ── */
         .call-window-overlay {
             display: none; position: fixed; inset: 0; z-index: 2500;
             background: rgba(10,10,14,0.92); backdrop-filter: blur(6px);
@@ -530,7 +528,8 @@
         .msg-friend { align-self: flex-start; background: var(--msg-friend-bg); color: var(--msg-friend-text); border-bottom-left-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,0.07); }
         .msg-sender { font-size: 11px; font-weight: 700; margin-bottom: 3px; opacity: 0.65; }
         .msg-text { font-size: 15px; white-space: pre-wrap; }
-        .msg-meta { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 4px; font-size: 11px; opacity: 0.55; }
+        .msg-meta { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 4px; font-size: 11px; opacity: 0.55; flex-wrap: wrap; }
+        .msg-edited-mark { font-style: italic; margin-right: 2px; user-select: none; }
         .msg-status { font-size: 13px; font-weight: bold; margin-left: 2px; transition: color 0.3s; user-select: none; }
         .msg-action-btn {
             padding: 3px 8px; font-size: 11px; border-radius: 6px;
@@ -558,7 +557,6 @@
         .msg-media { margin: 5px 0; border-radius: 8px; overflow: hidden; }
         .msg-media img { max-width: 100%; max-height: 280px; display: block; border-radius: 8px; cursor: pointer; }
         .msg-media video, .msg-media audio { max-width: 100%; border-radius: 8px; }
-        /* Grid gallery for messages bundling 2+ photos/videos — see addMessageBubble() */
         .msg-gallery { display: grid; gap: 3px; margin: 5px 0; border-radius: 8px; overflow: hidden; }
         .msg-gallery-item { display: block; border-radius: 4px; cursor: pointer; width: 100%; }
         img.msg-gallery-item { height: 140px; object-fit: cover; }
@@ -591,19 +589,20 @@
         }
         @keyframes statusPulse { 0%,100%{opacity:0.3;transform:scale(0.8)} 50%{opacity:1;transform:scale(1.2)} }
 
-        /* Reply bar */
-        .chat-reply-bar {
+        /* Reply & Edit bars */
+        .chat-reply-bar, .chat-edit-bar {
             display: none; padding: 5px 12px; background: var(--secondary-bg);
             border-top: 1px solid var(--border-color);
             align-items: center; gap: 8px; flex-shrink: 0;
         }
-        .chat-reply-bar.show { display: flex; }
+        .chat-reply-bar.show, .chat-edit-bar.show { display: flex; }
         .chat-reply-bar-content { flex: 1; font-size: 13px; border-left: 3px solid var(--reply-border); padding-left: 8px; min-width: 0; }
+        .chat-edit-bar .chat-reply-bar-content { border-left-color: var(--primary-color); }
         .chat-reply-bar-sender { font-weight: 700; font-size: 11px; }
         .chat-reply-bar-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .chat-reply-bar-close { width: 26px; height: 26px; border-radius: 50%; font-size: 15px; display: flex; align-items: center; justify-content: center; cursor: pointer; background: transparent; border: none; color: var(--text-color); padding: 0; margin: 0; width: 26px; }
 
-        /* Multi-attachment preview strip (photos/videos/files queued before sending) */
+        /* Multi-attachment preview strip */
         .chat-files-preview {
             display: none; flex-wrap: wrap; gap: 6px;
             padding: 8px 10px 2px; margin: 0 2px;
@@ -679,6 +678,7 @@
             border-radius: 16px; padding: 24px 22px 20px;
             max-width: 400px; width: 92%; box-shadow: 0 8px 40px rgba(0,0,0,0.3);
             animation: fadeIn 0.22s ease; color: var(--text-color);
+            max-height: 92vh; overflow-y: auto;
         }
         .modal-center { text-align: center; }
         .modal-icon { font-size: 44px; margin-bottom: 10px; }
@@ -730,7 +730,7 @@
             background: rgba(255,193,7,0.15); border: 1px solid rgba(255,193,7,0.4); color: #856404;
         }
 
-        /* Settings panel */
+        /* Settings panel & controls */
         .settings-panel {
             padding: 16px;
             border-top: 1px solid var(--border-color);
@@ -741,6 +741,21 @@
             padding: 6px 0; font-size: 13px; gap: 10px;
         }
         .settings-label { opacity: 0.7; flex: 1; }
+        .settings-select {
+            background: var(--secondary-bg);
+            color: var(--text-color);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 6px 10px;
+            font-size: 13px;
+            font-family: inherit;
+            cursor: pointer;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+        .settings-select:focus {
+            border-color: var(--primary-color);
+        }
         .toggle {
             position: relative; width: 36px; height: 20px;
             flex-shrink: 0;
@@ -823,9 +838,10 @@
         }
         .add-contact-form input:focus { outline: none; border-color: var(--primary-color); }
 
-        /* Danger zone in sidebar settings */
+        /* Danger zone inside settings */
         .danger-zone {
-            padding: 10px 14px 12px;
+            padding: 12px 0 4px;
+            margin-top: 14px;
             border-top: 1px solid var(--border-color);
         }
         .danger-zone-label { font-size: 10px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; opacity: 0.4; margin-bottom: 6px; }
@@ -862,7 +878,7 @@
     <div class="sidebar" id="sidebar">
         <div class="sidebar-header">
             <div class="sidebar-title-row">
-                <div class="sidebar-title">🔐 Scryptor <span class="badge">v2.2.3</span></div>
+                <div class="sidebar-title">🔐 Scryptor <span class="badge">v2.3 beta</span></div>
                 <div class="sidebar-actions">
                     <button class="icon-btn" id="btnAddContactBtn" title="Добавить контакт">➕</button>
                     <button class="icon-btn" id="btnSettingsBtn" title="Настройки">⚙️</button>
@@ -885,20 +901,11 @@
                 <div class="contacts-empty-text">Нет контактов.<br>Нажмите ➕ чтобы добавить.</div>
             </div>
         </div>
-
-        <div class="danger-zone">
-            <div class="danger-zone-label">Опасная зона</div>
-            <button class="btn btn-danger btn-full" id="btnDestroyAll" style="font-size:13px;padding:8px;">🔥 Уничтожить все данные</button>
-        </div>
     </div>
 
     <!-- ══ MAIN PANEL ══ -->
     <div class="main-panel" id="mainPanel">
-        <!-- Persistent in-call bar (visible above whichever chat/screen is open) — now just a
-             compact button showing call duration + crypto status; tap it to open the full
-             call window (video, self-view, and every call control live there — see
-             #callWindowOverlay below). The call itself keeps running while this window is
-             closed/minimized; nothing here tears anything down. -->
+        <!-- Persistent in-call bar -->
         <button class="call-active-bar" id="callActiveBar" title="Открыть окно звонка">
             <span class="call-pulse-dot"></span>
             <span id="callBarPeerName">—</span>
@@ -906,11 +913,10 @@
             <span class="call-status-badge" id="callStatusText"></span>
         </button>
 
-        <!-- Peer's call audio plays here (not through the video element — see buildRemoteStream) -->
+        <!-- Peer's call audio plays here -->
         <audio id="remoteCallAudio" autoplay playsinline></audio>
 
-        <!-- ══ CALL WINDOW ══ opened from the bar above; hangup is the only thing here that
-             actually ends the call — minimizing just closes this overlay. -->
+        <!-- ══ CALL WINDOW ══ -->
         <div class="call-window-overlay" id="callWindowOverlay">
             <div class="call-window">
                 <div class="call-window-header">
@@ -986,12 +992,22 @@
 
             <div class="peer-status-bar" id="peerStatusBar"></div>
 
+            <!-- Панель ответа -->
             <div class="chat-reply-bar" id="chatReplyBar">
                 <div class="chat-reply-bar-content">
                     <div class="chat-reply-bar-sender" id="replyBarSender"></div>
                     <div class="chat-reply-bar-text" id="replyBarText"></div>
                 </div>
                 <button class="chat-reply-bar-close" id="btnCancelReply">✕</button>
+            </div>
+
+            <!-- Панель редактирования сообщения -->
+            <div class="chat-edit-bar" id="chatEditBar">
+                <div class="chat-reply-bar-content">
+                    <div class="chat-reply-bar-sender">✏️ Редактирование сообщения</div>
+                    <div class="chat-reply-bar-text" id="editBarText"></div>
+                </div>
+                <button class="chat-reply-bar-close" id="btnCancelEdit">✕</button>
             </div>
 
             <div class="chat-files-preview" id="chatFilesPreview"></div>
@@ -1129,6 +1145,7 @@
 <div class="modal-overlay" id="settingsOverlay">
     <div class="modal">
         <div style="font-size:16px;font-weight:700;margin-bottom:14px;">⚙️ Настройки</div>
+        
         <div style="font-size:12px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;opacity:0.4;margin-bottom:8px;">Тема</div>
         <div class="theme-btn-row" id="themeButtons">
             <button class="theme-dot-btn t-cream" data-theme="cream" title="Кремовая"></button>
@@ -1138,19 +1155,39 @@
             <button class="theme-dot-btn t-forest" data-theme="forest" title="Лесная"></button>
             <button class="theme-dot-btn t-midnight" data-theme="midnight" title="Полночь"></button>
         </div>
+
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;opacity:0.4;margin:14px 0 8px;">Приватность и доступность</div>
+        <div class="settings-row">
+            <span class="settings-label">🛡️ Кто может отправлять мне запросы</span>
+            <select id="requestPrivacySelect" class="settings-select">
+                <option value="all">Все</option>
+                <option value="contacts">Только контакты</option>
+                <option value="none">Никто</option>
+            </select>
+        </div>
+        <div style="font-size:11px;opacity:0.45;margin-bottom:12px;line-height:1.4;">Неразрешённые входящие запросы будут молча игнорироваться (режим скрытого фаервола). При этом вы всегда можете отправлять запросы сами.</div>
+
         <div style="font-size:12px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;opacity:0.4;margin:14px 0 8px;">Безопасность</div>
         <div class="settings-row">
             <span class="settings-label">🔒 Локальный пароль при запуске</span>
             <label class="toggle"><input type="checkbox" id="appLockToggle"><span class="toggle-track"></span></label>
         </div>
         <div style="font-size:12px;opacity:0.45;margin-bottom:14px;line-height:1.4;">Шифрует приватный ключ и историю в IndexedDB паролем Argon2id</div>
+        
         <div style="font-size:12px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;opacity:0.4;margin-bottom:8px;">Резервная копия</div>
         <div style="display:flex;gap:8px;margin-bottom:6px;">
             <button class="btn btn-outline" id="btnExportBackup" style="flex:1;font-size:13px;">📤 Экспорт</button>
             <button class="btn btn-outline" id="btnImportBackup" style="flex:1;font-size:13px;">📥 Импорт</button>
         </div>
         <input type="file" id="importFileInput" style="display:none;" accept=".json">
-        <div style="font-size:11px;opacity:0.4;margin-bottom:16px;">Файл бэкапа = ваши ключи. Храните его как пароль.</div>
+        <div style="font-size:11px;opacity:0.4;margin-bottom:12px;">Файл бэкапа = ваши ключи. Храните его как пароль.</div>
+
+        <!-- Перенесённая кнопка уничтожения данных в самый низ настроек -->
+        <div class="danger-zone">
+            <div class="danger-zone-label">Опасная зона</div>
+            <button class="btn btn-danger btn-full" id="btnDestroyAll" style="font-size:13px;padding:9px;margin-bottom:12px;">🔥 Уничтожить все данные</button>
+        </div>
+
         <button class="btn btn-outline btn-full" id="btnCloseSettings">Закрыть</button>
     </div>
 </div>
@@ -1183,7 +1220,21 @@
         </div>
     </div>
 </div>
-<!-- Confirm chat delete -->
+
+<!-- ══ CONFIRM CLEAR CHAT (НОВОЕ МОДАЛЬНОЕ ОКНО) ══ -->
+<div class="modal-overlay" id="confirmClearChatOverlay">
+    <div class="modal modal-center">
+        <div class="modal-icon">🧹</div>
+        <div class="modal-title">Очистить историю чата?</div>
+        <div class="modal-sub">Вся переписка в этом чате будет удалена <b>только локально</b> на вашем устройстве. Это никак не затронет собеседника — у него все сообщения останутся.</div>
+        <div class="modal-btns">
+            <button class="btn btn-outline" id="btnCancelClearChat">Отмена</button>
+            <button class="btn btn-danger" id="btnConfirmClearChat">Очистить у меня</button>
+        </div>
+    </div>
+</div>
+
+<!-- ══ CONFIRM CHAT DELETE ══ -->
 <div class="modal-overlay" id="confirmDeleteChatOverlay">
     <div class="modal modal-center">
         <div class="modal-icon">🗑️</div>

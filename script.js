@@ -56,11 +56,6 @@ const RTC_CONFIG = {
     iceCandidatePoolSize: 10
 };
 
-// Video-call transport guardrails. The camera is captured at 640x480, so keeping
-// the encoder around 500 kbps / 24 fps leaves room for RTP/RTCP, audio and the
-// encrypted data channel on ordinary connections. In constrained conditions
-// the browser is asked to reduce resolution rather than let the encoded stream
-// become an unstable high-bitrate burst.
 const CALL_VIDEO_MAX_BITRATE = 500_000;
 const CALL_VIDEO_MAX_FRAMERATE = 24;
 
@@ -72,22 +67,19 @@ let appLockKey  = null;
 let contacts = new Map();             
 let activeContactId = null;           
 
+// ── Privacy & Outbound Request Tracking ──
+let requestPrivacy = localStorage.getItem('requestPrivacy') || 'all'; // 'all' | 'contacts' | 'none'
+const outboundPendingPeers = new Set(); // пиры, которым МЫ сами отправили запрос
+const ignoredOffersCache   = new Map(); // senderId -> { data, ts } (кэш молча проигнорированных входящих офферов)
+
 // ── Signaling ──
 let mqttClient    = null;
-//let pendingOfferData   = null;
 
 let currentRequest = null;       // текущий обрабатываемый запрос
 let pendingRequests = [];        // очередь входящих запросов
 let isRequestModalOpen = false;  // флаг открытого модального окна
 
 // ── Per-peer connection/crypto sessions ──
-// Each contact you can be connected to gets its own PeerSession. This is what
-// used to be a single set of "the one active connection" globals
-// (peerConnection, dataChannel, ratchet state, handshake material, reconnect
-// timers, ...). Keeping them per-peer instead of global is what lets you have
-// several chats connected — and able to send/receive — at the same time,
-// instead of connecting to/accepting a new contact tearing down whichever
-// connection happened to exist before.
 class PeerSession {
     constructor(peerId) {
         this.peerId = peerId;
@@ -106,30 +98,25 @@ class PeerSession {
         this.myEphKxKeyPair = null;
         this.myEphMlKemPair = null;
         this.tempFriendEphX25519 = null;
-        this.pendingDH = null; // {dh1, termA, termB, dh4} while awaiting HANDSHAKE_CT (responder side)
+        this.pendingDH = null;
 
-        // Double Ratchet state — see RatchetOps below
+        // Double Ratchet state
         this.ratchetState = { RK:null, CKs:null, CKr:null, DHs:null, DHr:null, Ns:0, Nr:0, PN:0, skipped:{} };
 
-        // Reconnect / heartbeat (per peer, not global)
+        // Reconnect / heartbeat
         this.heartbeatInterval = null;
         this.heartbeatTimeout  = null;
-        this.heartbeatSuspended = false; // true while a large chunked transfer is in flight — see suspendHeartbeat()
-        this.transferInFlight   = 0;     // count of concurrent chunked send/receive ops for this peer
+        this.heartbeatSuspended = false;
+        this.transferInFlight   = 0;
         this.isReconnecting    = false;
         this.reconnectAttempts = 0;
         this.reconnectTimer    = null;
         this.connectionLostNotified = false;
 
-        // Voice/video call — null when idle. See newCallState() in the VOICE CALLS section.
+        // Voice/video call
         this.call = null;
-        // Persistent audio+video RTCRtpTransceivers used for calls on THIS PeerConnection:
-        // { audio, video, encrypted }. They are created once (before the first call
-        // negotiation) and then re-used by every later call and every camera toggle —
-        // Chrome only lets createEncodedStreams() run before a transceiver's first
-        // negotiation, so we must never create/replace transceivers mid-call.
         this.mediaTx = null;
-        this.callSeed = null;    // per-connection call-key seed derived from the hybrid (X25519 + ML-KEM) handshake root
+        this.callSeed = null;
     }
 
     get audioSender() { return this.mediaTx?.audio?.sender || null; }
@@ -174,9 +161,10 @@ function destroySession(peerId) {
 
 // ── UI/chat state ──
 let chatMessageCounter = 0;
-let chatAttachedFiles  = []; // [{file, data}] — one or more photos/videos/files queued for the next message
-let attachmentPreviewUrls = []; // objectURLs for the attachment preview strip, revoked on re-render
+let chatAttachedFiles  = [];
+let attachmentPreviewUrls = [];
 let replyToGlobalId    = null;
+let editingGlobalId    = null; // ID редактируемого сообщения
 const globalToLocalMap = new Map();
 const replyInfoCache   = new Map();
 let mediaObjectUrls    = [];
@@ -190,16 +178,11 @@ let typingTimer   = null;
 let passwordModalResolve = null;
 let msgIdToDelete = null;
 
-// ── Voice call UI state (global — only one call can be active at a time) ──
-let activeCallPeerId       = null; // peerId of the call currently live/ringing on screen
-let pendingIncomingCallPeer = null; // peerId of an incoming call awaiting accept/reject
+// ── Voice call UI state ──
+let activeCallPeerId       = null;
+let pendingIncomingCallPeer = null;
 let ringtoneInterval        = null;
 
-// Which input devices to use for calls — an empty string means "let the
-// browser pick its default". Persisted across reloads so a choice (e.g.
-// "use my headset mic, not the laptop's built-in one") survives past this
-// call. Labels for the <select> options are only populated once permission
-// has actually been granted at least once (see populateCallDeviceSelectors).
 let preferredMicDeviceId = localStorage.getItem('preferredMicDeviceId') || '';
 let preferredCamDeviceId = localStorage.getItem('preferredCamDeviceId') || '';
 
@@ -595,6 +578,15 @@ async function updateMsgStatus(gId, status) {
     }
 }
 
+async function updateMsgTextInDB(gId, newText) {
+    const msgs = await dbGetAllByIndex('messages', 'byGId', gId);
+    for (const m of msgs) {
+        m.text   = newText;
+        m.edited = true;
+        await dbPut('messages', m);
+    }
+}
+
 async function deleteMsgFromDB(gId) {
     const msgs = await dbGetAllByIndex('messages', 'byGId', gId);
     for (const m of msgs) await dbDelete('messages', m.id);
@@ -609,10 +601,6 @@ async function loadHistory(contactId) {
 // ═══════════════════════════════════════════════════════════
 //  DOUBLE RATCHET
 // ═══════════════════════════════════════════════════════════
-// Same Double Ratchet math as before — the only change is that state now
-// lives on the calling PeerSession (state passed in explicitly) instead of
-// a single `this.state` shared by the whole app, so each peer ratchets
-// independently.
 const RatchetOps = {
     MAX_SKIP: 100,
 
@@ -679,7 +667,6 @@ const RatchetOps = {
         return { mk: kdf.MK, tentativeState: ts, skipKeyToRemove: null };
     },
 
-    // Commits the tentative state produced by ratchetDecryptTentative onto the session.
     commitState(session, ts, skipKeyToRemove) {
         if (skipKeyToRemove) { secureZero(session.ratchetState.skipped[skipKeyToRemove]); delete session.ratchetState.skipped[skipKeyToRemove]; }
         if (ts) session.ratchetState = ts;
@@ -768,14 +755,6 @@ function unpackPayload(bytes) {
     return { metadata, binaryData };
 }
 
-// Multi-attachment variant of packPayload/unpackPayload: one JSON metadata
-// header (with metadata.files describing each attachment) followed by each
-// attachment's raw bytes, each prefixed with its own 4-byte length. Used for
-// messages carrying one or more photos/videos/files bundled together. Since
-// this whole blob is encrypted and sent as a single atomic envelope (chunked
-// at the transport level only, reassembled before decryption — see
-// handleChunk), the recipient only ever sees it once every attachment has
-// fully arrived; there's no separate per-attachment delivery to race against.
 function packMultiPayload(metadata, buffers) {
     const metaBytes = te.encode(JSON.stringify(metadata));
     let total = 4 + metaBytes.length;
@@ -850,7 +829,7 @@ function showFingerprintModal() {
 }
 
 // ═══════════════════════════════════════════════════════════
-//  SIGNALING (MQTT)
+//  SIGNALING (MQTT) & PRIVACY FIREWALL
 // ═══════════════════════════════════════════════════════════
 async function initSignalling() {
     return new Promise((resolve, reject) => {
@@ -909,10 +888,22 @@ function sendSignal(targetId, data) {
     mqttClient.publish(SIGNALING_TOPIC + targetId, JSON.stringify(data));
 }
 
+function shouldAllowIncomingRequest(senderId) {
+    // Если мы сами недавно нажали «Подключиться» к этому пиру — всегда пропускаем
+    if (outboundPendingPeers.has(senderId)) return true;
+    if (requestPrivacy === 'all') return true;
+    if (requestPrivacy === 'contacts') return contacts.has(senderId);
+    if (requestPrivacy === 'none') return false;
+    return true;
+}
+
 async function handleIncomingOffer(data) {
     const senderId = data.sender;
     const nickname = data.senderNick || null;
     const ikPub = data.senderIkPub;
+
+    outboundPendingPeers.delete(senderId);
+    ignoredOffersCache.delete(senderId);
 
     const existing = contacts.get(senderId);
     if (!existing) {
@@ -927,10 +918,6 @@ async function handleIncomingOffer(data) {
         renderContactsList();
     }
 
-    // Note: this used to force-switch the open chat to whichever contact just
-    // sent an offer/reconnect. That's exactly what broke "other" chats when
-    // this fired in the background — removed so background connections don't
-    // disturb whatever chat you're currently reading.
     await handleOffer(data.offer, senderId);
 }
 
@@ -940,7 +927,7 @@ function acceptConnectionRequest() {
     const data = currentRequest;
     currentRequest = null;
     isRequestModalOpen = false;
-    handleIncomingOffer(data); // асинхронно, но не ждём
+    handleIncomingOffer(data);
     showNextRequest();
 }
 
@@ -966,18 +953,44 @@ function removePendingRequestsFrom(senderId) {
 
 async function handleSignalMessage(data) {
     if (data.type === 'connection_request') {
-            // Реконнект – обрабатываем сразу, не показывая модалку
-            if (data.isReconnect && sessions.has(data.sender)) {
-                await handleIncomingOffer(data);
+        // Реконнект уже существующей сессии — пропускаем сразу
+        if (data.isReconnect && sessions.has(data.sender)) {
+            await handleIncomingOffer(data);
+            return;
+        }
+
+        // Если мы сами сейчас ждём ответа от этого пира (взаимный запрос / glare),
+        // или мы инициировали подключение к нему — принимаем без лишней модалки!
+        if (outboundPendingPeers.has(data.sender)) {
+            const existingSession = sessions.get(data.sender);
+            const hasLocalOffer = existingSession?.peerConnection?.signalingState === 'have-local-offer';
+            if (hasLocalOffer) {
+                // Разрешаем коллизию (glare) детерминированно по shortId
+                if (myIdentity.shortId > data.sender) {
+                    await handleIncomingOffer(data);
+                }
+                // Иначе наш оффер главнее — ждём answer от собеседника
                 return;
             }
-            // Добавляем запрос в очередь
-            pendingRequests.push(data);
-            if (!isRequestModalOpen) {
-                showNextRequest();
-            }
+            await handleIncomingOffer(data);
             return;
+        }
+
+        // Проверка настройки приватности («Кто может отправлять мне запросы»)
+        if (!shouldAllowIncomingRequest(data.sender)) {
+            // Молча игнорируем (как фаервол DROP — ничего не отправляем обратно),
+            // но сохраняем свежий оффер в кэш на случай, если мы сами решим написать этому пиру!
+            ignoredOffersCache.set(data.sender, { data, ts: Date.now() });
+            return;
+        }
+
+        pendingRequests.push(data);
+        if (!isRequestModalOpen) {
+            showNextRequest();
+        }
+        return;
     } else if (data.type === 'request_rejected') {
+        outboundPendingPeers.delete(data.sender);
         if (activeContactId === data.sender) { updateLog("Запрос отклонён собеседником", "error"); resetConnectButton(); }
         const session = sessions.get(data.sender);
         if (session) {
@@ -985,6 +998,7 @@ async function handleSignalMessage(data) {
             if (session.peerConnection) { try { session.peerConnection.close(); } catch {} session.peerConnection = null; }
         }
     } else if (data.type === 'answer') {
+        outboundPendingPeers.delete(data.sender);
         const session = sessions.get(data.sender);
         if (!session?.peerConnection) {
             console.warn("Получен 'answer', но peerConnection отсутствует — игнорируем.");
@@ -1007,6 +1021,16 @@ async function handleSignalMessage(data) {
             if (activeContactId === data.sender) updateLog("Ошибка применения ответа: " + e.message, "error");
         }
     } else if (data.type === 'candidate') {
+        // Если пир был молча проигнорирован и у нас нет ни сессии, ни исходящего запроса к нему —
+        // не создаём пустую сессию, просто буферизуем кандидаты внутри кэша игнорированных офферов
+        if (!sessions.has(data.sender) && !outboundPendingPeers.has(data.sender) && !shouldAllowIncomingRequest(data.sender)) {
+            const cached = ignoredOffersCache.get(data.sender);
+            if (cached) {
+                cached.candidates = cached.candidates || [];
+                cached.candidates.push(data.candidate);
+            }
+            return;
+        }
         const session = getOrCreateSession(data.sender);
         if (session.peerConnection?.remoteDescription?.type) {
             try { await session.peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch {}
@@ -1032,7 +1056,7 @@ function createPeerConnection(targetId) {
     const session = getOrCreateSession(targetId);
     if (session.peerConnection) { try { session.peerConnection.close(); } catch {} }
     session.peerConnection = new RTCPeerConnection(RTC_CONFIG);
-    session.mediaTx = null; // transceivers belong to one PeerConnection — a new PC starts clean
+    session.mediaTx = null;
 
     session.peerConnection.onicecandidate = e => {
         if (e.candidate) sendSignal(targetId, { type:'candidate', candidate: e.candidate });
@@ -1045,19 +1069,6 @@ function createPeerConnection(targetId) {
             clearTimeout(session.connectionTimeout);
         } else if (state === 'disconnected' || state === 'failed') {
             if (activeContactId === targetId) updateLog("P2P соединение разорвано", "error");
-
-            // 'failed' means the ICE agent gave up entirely — no candidate pair
-            // worked (this is what's behind Firefox's "your TURN server appears
-            // to be broken"). If this happened before the data channel ever
-            // opened, its 'onclose' handler may never fire (it never opened to
-            // begin with), so the existing 90s connect-timeout / 30s reconnect
-            // timeout would otherwise be the only thing to notice — leaving the
-            // user staring at a spinner for up to a minute and a half for
-            // nothing. React immediately instead, but only for that "never
-            // actually connected yet" case — a session whose data channel DID
-            // open already has a working recovery path via
-            // handleConnectionLost() triggered from onclose, and we don't want
-            // to race with that here.
             if (state === 'failed' && !session.isMlKemReady) {
                 clearTimeout(session.connectionTimeout);
                 try { session.peerConnection.close(); } catch {}
@@ -1073,11 +1084,6 @@ function createPeerConnection(targetId) {
         }
     };
 
-    // The remote audio/video tracks are wired up explicitly from the persistent
-    // transceivers (see ensureMediaTransceivers/buildRemoteStream), and the
-    // encoded-stream pipes are attached there too — NOT here: by the time ontrack
-    // fires it is already too late for createEncodedStreams() on the receiver.
-    // This handler is only a safety net that keeps the UI bound to the stream.
     session.peerConnection.ontrack = e => {
         const s = sessions.get(targetId);
         if (!s?.call) return;
@@ -1100,16 +1106,50 @@ async function initiateConnection() {
     const already = sessions.get(targetId);
     if (already?.isMlKemReady) { showStatus('info','Уже подключено'); return; }
 
+    // Помечаем, что МЫ сами инициировали связь с этим пиром (разблокирует его в фаерволе приватности)
+    outboundPendingPeers.add(targetId);
+
+    // Если этот пир уже висит в очереди входящих запросов — принимаем его сразу!
+    const pendingIdx = pendingRequests.findIndex(r => r.sender === targetId);
+    if (pendingIdx !== -1) {
+        const reqData = pendingRequests.splice(pendingIdx, 1)[0];
+        await handleIncomingOffer(reqData);
+        return;
+    }
+    if (currentRequest && currentRequest.sender === targetId) {
+        acceptConnectionRequest();
+        return;
+    }
+
+    // Если собеседник недавно присылал нам запрос, который мы молча проигнорировали из-за настроек приватности
+    // (и его оффер ещё свежий, < 85 сек, т.к. таймаут на той стороне 90 сек),
+    // сразу отвечаем на его оффер И одновременно готовы к новому!
+    const ignored = ignoredOffersCache.get(targetId);
+    if (ignored && (Date.now() - ignored.ts < 85000)) {
+        ignoredOffersCache.delete(targetId);
+        const btn = document.getElementById('btnConnect');
+        if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Подключение...'; }
+        const s = getOrCreateSession(targetId);
+        if (ignored.candidates?.length) {
+            s.iceCandidateBuffer.push(...ignored.candidates);
+        }
+        await handleIncomingOffer(ignored.data);
+        return;
+    }
+    ignoredOffersCache.delete(targetId);
+
     const btn = document.getElementById('btnConnect');
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Подключение...';
 
     try {
         await sodium.ready;
+        await ensureSignalling();
         const session = createPeerConnection(targetId);
 
         clearTimeout(session.connectionTimeout);
         session.connectionTimeout = setTimeout(() => {
+            outboundPendingPeers.delete(targetId);
             if (activeContactId === targetId) { updateLog("Таймаут подключения. Проверьте ID и сеть.", "error"); resetConnectButton(); }
             if (session.peerConnection) { try { session.peerConnection.close(); } catch {} session.peerConnection = null; }
         }, 90000);
@@ -1119,14 +1159,13 @@ async function initiateConnection() {
         sendSignal(targetId, { type: 'connection_request', offer });
         if (activeContactId === targetId) updateLog("Запрос отправлен. Ожидаем ответа...", "info");
     } catch(e) {
+        outboundPendingPeers.delete(targetId);
         if (activeContactId === targetId) updateLog("Ошибка WebRTC: " + e.message, "error");
         resetConnectButton();
         const session = sessions.get(targetId);
         if (session) clearTimeout(session.connectionTimeout);
     }
 }
-
-
 
 async function handleOffer(offer, senderId) {
     try {
@@ -1157,14 +1196,12 @@ function setupDataChannel(session, channel, targetId) {
     channel.binaryType = "arraybuffer";
 
     channel.onopen = () => {
+        outboundPendingPeers.delete(targetId);
+        ignoredOffersCache.delete(targetId);
         clearTimeout(session.connectionTimeout);
         clearTimeout(session.reconnectTimer);
         session.isReconnecting = false; session.reconnectAttempts = 0; session.connectionLostNotified = false;
         if (activeContactId === targetId) updateLog("Канал открыт. Рукопожатие...", "success");
-        // NOTE: previously ended the MQTT signaling client here once a P2P
-        // channel opened. That's fine with only one possible connection, but
-        // it breaks multi-chat: MQTT is still needed to signal/accept
-        // connections to *other* contacts. Signaling now just stays up.
         startHeartbeat(session, targetId);
         startCryptoHandshake(session);
     };
@@ -1189,10 +1226,6 @@ function handleConnectionLost(targetId) {
     }
     stopHeartbeat(session);
 
-    // Anything still sitting in "sent" (i.e. not yet delivered/read) for this
-    // peer is now genuinely in doubt — flag it so the person can retry it,
-    // instead of the old approach of guessing after a fixed timer (which is
-    // exactly what used to misfire on slow file transfers).
     for (const [gId, entry] of messageStatusMap) {
         if (entry.peerId === targetId && entry.status === 'sent') markMessageFailed(gId);
     }
@@ -1200,13 +1233,6 @@ function handleConnectionLost(targetId) {
     if (!session.isReconnecting) startReconnection(targetId);
 }
 
-// Pausing the heartbeat while suspend=true stops us from sending a PING that
-// would otherwise queue up behind a large in-flight transfer on this same
-// ordered, reliable data channel — and, symmetrically, stops us from acting
-// on a PONG that never arrives in time for the same reason. A dropped
-// connection is still caught immediately via dataChannel.onclose /
-// oniceconnectionstatechange either way, so nothing is lost by pausing this
-// secondary liveness check while we already know why the peer is quiet.
 function suspendHeartbeat(session, suspend) {
     if (!session) return;
     session.heartbeatSuspended = suspend;
@@ -1216,7 +1242,7 @@ function suspendHeartbeat(session, suspend) {
 function startHeartbeat(session, targetId) {
     stopHeartbeat(session);
     session.heartbeatInterval = setInterval(() => {
-        if (session.heartbeatSuspended) return; // large transfer in progress — see sendEnvelope()/handleChunk()
+        if (session.heartbeatSuspended) return;
         if (session.dataChannel?.readyState === 'open') {
             try {
                 session.dataChannel.send(JSON.stringify({ type: 'PING' }));
@@ -1377,10 +1403,7 @@ async function handleIncomingP2PData(session, peerId, data) {
         if (msg.type === 'CHAT_MSG') { receiveMessage(session, peerId, msg.payload); return; }
         if (msg.type === 'CHAT_CHUNK') { handleChunk(session, peerId, msg); return; }
 
-        // ── Voice call signaling — all riding the already-connected, already
-        // TOFU-verified data channel instead of raw MQTT, so nothing here
-        // needs its own authentication: it inherits the peer identity check
-        // already performed in HANDSHAKE_PK below. ──
+        // ── Voice call signaling ──
         if (msg.type === 'CALL_OFFER') {
             if (activeCallPeerId || session.call) {
                 if (session.dataChannel?.readyState === 'open')
@@ -1391,7 +1414,7 @@ async function handleIncomingP2PData(session, peerId, data) {
             session.call.state = 'ringing_in';
             session.call.peerSupportsFrameEncryption = !!msg.supportsFrameEncryption;
             session.call.frameEncryptionEnabled = isInsertableStreamsSupported() && session.call.peerSupportsFrameEncryption;
-            if (session.mediaTx) session.call.frameEncryptionEnabled = session.mediaTx.encrypted; // pipes already exist on this connection — mode can't change
+            if (session.mediaTx) session.call.frameEncryptionEnabled = session.mediaTx.encrypted;
             showIncomingCallUI(peerId);
             return;
         }
@@ -1400,7 +1423,7 @@ async function handleIncomingP2PData(session, peerId, data) {
             clearTimeout(session.call.ringTimeout);
             session.call.peerSupportsFrameEncryption = !!msg.supportsFrameEncryption;
             session.call.frameEncryptionEnabled = isInsertableStreamsSupported() && session.call.peerSupportsFrameEncryption;
-            if (session.mediaTx) session.call.frameEncryptionEnabled = session.mediaTx.encrypted; // pipes already exist on this connection — mode can't change
+            if (session.mediaTx) session.call.frameEncryptionEnabled = session.mediaTx.encrypted;
             await onCallAccepted(session, peerId);
             return;
         }
@@ -1428,9 +1451,6 @@ async function handleIncomingP2PData(session, peerId, data) {
             return;
         }
         if (msg.type === 'VIDEO_MUTE') {
-            // The camera is toggled with replaceTrack(), which is invisible to the other side's
-            // WebRTC stack (no renegotiation, no 'ended' event) — so the peer would be left staring
-            // at a frozen last frame. This signal is what drives their video/avatar switch.
             const s = sessions.get(peerId);
             if (!s?.call) return;
             s.call.remoteVideoActive = !msg.muted;
@@ -1525,8 +1545,6 @@ async function handleIncomingP2PData(session, peerId, data) {
         }
         else if (msg.type === 'HANDSHAKE_DONE') {
             switchToChat(peerId);
-            // Bob has confirmed he already finalized his ratchet state (he sent
-            // HANDSHAKE_DONE right after doing so), so it's safe to prime him now.
             sendRatchetPrimer(session);
         }
     } catch(e) {
@@ -1550,10 +1568,6 @@ function finalizeHandshake(session, peerId, rootKey, friendEphX25519Pub) {
             if (btn) btn.disabled = false;
         }
     });
-    // Call-key seed: derived from the handshake root BEFORE initState() — which wipes rootKey in place on the
-    // initiator side. Unlike ratchetState.RK it never changes while this connection lives, so both peers always
-    // derive identical call keys no matter when each of them does it (RK moves on every DH-ratchet step, i.e.
-    // whenever a text message crosses mid-ringing, which used to be able to desync the two sides).
     if (session.callSeed) secureZero(session.callSeed);
     session.callSeed = sodium.crypto_generichash(32, CALL_KEY_CONTEXT, rootKey);
     session.ratchetState = RatchetOps.initState(rootKey, session.isInitiatorRole, friendEphX25519Pub, session.myEphKxKeyPair);
@@ -1569,27 +1583,9 @@ function finalizeHandshake(session, peerId, rootKey, friendEphX25519Pub) {
 // ═══════════════════════════════════════════════════════════
 //  RATCHET AUTO-PRIMING
 // ═══════════════════════════════════════════════════════════
-// Which side is Double-Ratchet "Alice" (session.isInitiatorRole) is decided
-// purely by comparing the two identity keys — it has nothing to do with who
-// actually clicked "Подключиться" in the UI, and it never changes for a
-// given contact pair. That means, without this, "Alice" always gets a ready
-// CKs from RatchetOps.initState() and can type immediately, while "Bob" is
-// stuck with CKs === null until Alice's first real message arrives and runs
-// a DH ratchet step — i.e. on every fresh connection *and every reconnect*,
-// the same person for a given pair is forced to "write first" just to
-// unlock the other person's send button. Over long-term use (especially
-// with the frequent reconnects the app already does) that's annoying.
-//
-// Fix: right after a handshake finishes, whichever side is "Alice" fires
-// one throwaway ratchet-encrypted packet at "Bob" automatically. It carries
-// no text, is never rendered as a bubble, never persisted to IndexedDB,
-// never acked/read-receipted, and doesn't touch unread counts or
-// lastSeenAt — its only job is to run the DH ratchet step on Bob's side so
-// his CKs is populated and he can send immediately too. Envelope type 'sys'
-// keeps it fully out of the normal message pipeline.
 async function sendRatchetPrimer(session) {
-    if (!session?.isInitiatorRole) return;          // only "Alice" needs to prime the other side
-    if (!session.ratchetState?.CKs) return;          // ratchet not initialized yet — nothing to send
+    if (!session?.isInitiatorRole) return;
+    if (!session.ratchetState?.CKs) return;
     if (!session.dataChannel || session.dataChannel.readyState !== 'open') return;
     try {
         const rData      = RatchetOps.ratchetEncrypt(session.ratchetState);
@@ -1620,7 +1616,7 @@ function switchToChat(peerId) {
 function resendPendingAcknowledgements(peerId) {
     const session = sessions.get(peerId);
     if (!session?.dataChannel || session.dataChannel.readyState !== 'open') return;
-    if (activeContactId !== peerId) return; // bubbles for this peer only exist in the DOM when its chat is open
+    if (activeContactId !== peerId) return;
     document.querySelectorAll('.msg-bubble.msg-friend').forEach(bubble => {
         const msgId = bubble.dataset.msgId;
         if (msgId && !ackedMessages.has(msgId)) {
@@ -1636,89 +1632,29 @@ function resendPendingAcknowledgements(peerId) {
 
 // ═══════════════════════════════════════════════════════════
 //  VOICE CALLS
-//
-//  Design notes (see also chat with Wolf that produced this section):
-//
-//  - Call *signaling* (offer/accept/reject/cancel/hangup + the renegotiated
-//    SDP for the audio track) rides the already-open, already TOFU-verified
-//    data channel — not raw MQTT. That channel only exists once HANDSHAKE_PK
-//    has already pinned the peer's identity key, so nothing here needs its
-//    own authentication step. New ICE candidates thrown up by adding the
-//    audio track (rare — same bundled transport as the data channel) reuse
-//    the existing MQTT 'candidate' relay in handleSignalMessage(), so no new
-//    signaling path was needed for that either.
-//
-//  - Call keys are derived from session.callSeed — a keyed hash of the hybrid
-//    X25519 + ML-KEM-768 handshake root, taken once in finalizeHandshake() —
-//    plus the per-call random callId. So call media inherits the same
-//    post-quantum-protected root of trust as text messages, fresh per call,
-//    without touching the messaging ratchet. (Earlier versions read the live
-//    ratchet root key instead; that value moves whenever a DH-ratchet step
-//    happens, so the two peers could end up with different keys.)
-//
-//  - Media transceivers are created ONCE per PeerConnection, before the first
-//    call negotiation, and are re-used afterwards (camera on/off and later calls
-//    use replaceTrack(), never addTrack/removeTrack). Chrome's
-//    createEncodedStreams() only works before a transceiver's first negotiation
-//    ("Too late to create encoded streams" otherwise), so the frame-encryption
-//    pipes are attached at that moment and read the current call's keys
-//    dynamically; frames are dropped while no call (= no key) is active.
-//
-//  - We deliberately do NOT run a full per-frame Double Ratchet (DH step per
-//    audio frame) here. Two reasons: (1) audio frames arrive ~50/sec and a
-//    scalar-mult per frame is wasteful for no real benefit; (2) real-time
-//    media over SRTP is lossy/unordered by design (no retransmission), so a
-//    strict "advance the ratchet by one for every frame" scheme desyncs the
-//    instant a single packet is dropped — recovering from that needs either
-//    per-frame ratchet metadata (bigger packets, more complexity) or a
-//    fast-forwardable skipped-key cache like the text ratchet already has.
-//    That's real, solvable engineering (Signal/MLS-style call encryption
-//    does it), but it's a project on its own. What we do instead — a single
-//    AEAD key derived fresh per call, discarded at hangup, with a random
-//    192-bit nonce per frame — gives every call forward secrecy *between*
-//    calls (compromise one call's key, older/future calls are unaffected)
-//    and full post-quantum-derived confidentiality of the actual audio
-//    content, which is what was asked for. What it does NOT give is
-//    moment-to-moment forward secrecy *within* one live call (a key
-//    compromised mid-call exposes that whole call). Flagging that honestly
-//    rather than pretending otherwise.
-//
-//  - The extra AEAD layer runs over WebRTC's Insertable Streams API for
-//    encoded audio frames. Video deliberately remains on native WebRTC
-//    DTLS-SRTP: it is already encrypted in transit, and transforming video
-//    delta frames adds a failure mode where one dropped transformed frame can
-//    leave the decoder visibly corrupted until a later key frame. Insertable
-//    Streams support is not
-//    universal (solid in Chromium-based browsers, patchier elsewhere), so
-//    this is feature-detected: if unavailable, the call still works and is
-//    still protected by standard WebRTC DTLS-SRTP — whose handshake
-//    fingerprint is itself exchanged over our authenticated data channel,
-//    which rules out a MITM on the call — it just won't carry the extra
-//    post-quantum layer. The in-call bar shows which mode is active.
 // ═══════════════════════════════════════════════════════════
-
 function newCallState(callId, isCallInitiator) {
     return {
         callId,
         isCallInitiator,
-        state: 'ringing_out',   // ringing_out | ringing_in | connecting | active
+        state: 'ringing_out',
         localStream: null,
-        remoteAudioStream: null,  // peer's audio only  -> plays through <audio id="remoteCallAudio">
-        remoteVideoStream: null,  // peer's video only  -> shown in the (muted) <video id="remoteCallVideo">
+        remoteAudioStream: null,
+        remoteVideoStream: null,
         isMuted: false,
-        videoEnabled: false,      // local camera — off by default, toggled via toggleCallVideo()
-        videoBusy: false,         // true while a camera toggle is in progress (guards double clicks)
-        remoteVideoActive: false, // driven by the peer's VIDEO_MUTE signal
+        videoEnabled: false,
+        videoBusy: false,
+        remoteVideoActive: false,
         startTime: null,
         timerInterval: null,
         ringTimeout: null,
         callTxKey: null,
         callRxKey: null,
-        peerSupportsFrameEncryption: null, // set once we hear from the peer (see CALL_OFFER/CALL_ACCEPT handlers)
-        frameEncryptionEnabled: false,     // true only once BOTH sides are known to support Insertable Streams
-        insertableActive: false,   // drives the DTLS/PQ status text
-        negotiating: false,        // true while our own renegotiateCall() offer is in flight
-        renegotiatePending: false  // another renegotiation was requested while negotiating was true
+        peerSupportsFrameEncryption: null,
+        frameEncryptionEnabled: false,
+        insertableActive: false,
+        negotiating: false,
+        renegotiatePending: false
     };
 }
 
@@ -1727,12 +1663,6 @@ function isInsertableStreamsSupported() {
            typeof RTCRtpReceiver !== 'undefined' && 'createEncodedStreams' in RTCRtpReceiver.prototype;
 }
 
-// Derives this call's symmetric keys from the session's current ratchet root
-// key + the call's random id. Both peers compute the same values independently
-// (no extra round trip needed) since both already share RK and both saw the
-// callId in the plaintext CALL_OFFER. isInitiatorRole is the stable A/B label
-// already agreed during the text handshake — reused here purely as a label so
-// each side's "tx" key equals the other side's "rx" key, nothing more.
 function deriveCallKeys(session, callId) {
     const material = new Uint8Array(CALL_KEY_CONTEXT.length + callId.length);
     material.set(CALL_KEY_CONTEXT, 0);
@@ -1746,9 +1676,6 @@ function deriveCallKeys(session, callId) {
     return { callTxKey, callRxKey };
 }
 
-// Sets up the optional frame-encryption pipe for ONE sender or receiver.
-// Currently used for audio only: video deliberately stays on native
-// DTLS-SRTP to avoid decoder starvation when a transformed delta frame is lost.
 function pipeEncodedStream(streams, transformFn) {
     streams.readable.pipeThrough(new TransformStream({ transform: transformFn })).pipeTo(streams.writable).catch(() => {});
 }
@@ -1758,12 +1685,6 @@ function attachTransceiverEncryption(session, tx, isVideo) {
     pipeEncodedStream(tx.receiver.createEncodedStreams(), (c, ctrl) => decryptCallFrame(session, c, ctrl, isVideo));
 }
 
-// Creates (caller) or adopts (callee) the persistent audio+video transceivers.
-//  - caller: addTransceiver() BEFORE createOffer, so the offer carries both m-lines
-//  - callee: the transceivers already exist after setRemoteDescription(offer); this
-//    must be called right after it and BEFORE createAnswer
-// Video is negotiated up front with no track at all (camera off); turning the camera
-// on later is just sender.replaceTrack(track) — no SDP round trip, no new sender.
 function ensureMediaTransceivers(session, role) {
     if (session.mediaTx) {
         session.call.frameEncryptionEnabled = session.mediaTx.encrypted;
@@ -1784,12 +1705,6 @@ function ensureMediaTransceivers(session, role) {
         audio.direction = 'sendrecv';
         video.direction = 'sendrecv';
     }
-    // Keep the additional Insertable-Streams AEAD layer on audio, but do not
-    // transform encoded video frames here. Video is already protected by
-    // WebRTC's mandatory DTLS-SRTP transport encryption. In the old path, a
-    // single dropped/decryption-failed delta frame could leave the decoder
-    // without a usable reference until the next key frame, producing the
-    // characteristic giant-block/pixel corruption seen in calls.
     if (encrypted) {
         try {
             attachTransceiverEncryption(session, audio, false);
@@ -1815,23 +1730,11 @@ async function configureCallVideoSender(sender) {
             encoding.maxBitrate = CALL_VIDEO_MAX_BITRATE;
             encoding.maxFramerate = CALL_VIDEO_MAX_FRAMERATE;
         }
-        // Under congestion prefer a smaller frame over a very low-quality full
-        // resolution frame. This keeps the picture recognizable instead of
-        // encouraging the encoder to spend its limited bandwidth on oversized
-        // delta frames.
         params.degradationPreference = 'maintain-framerate';
         await sender.setParameters(params);
-    } catch {
-        // Older browsers may expose only a subset of RTCRtpSendParameters.
-        // The call itself must continue even when these optional guardrails
-        // are unavailable.
-    }
+    } catch {}
 }
 
-// Audio and video go into SEPARATE streams / media elements on purpose. A single
-// stream with a video track that has not yet received any frame (peer's camera is
-// off) leaves a <video> element stuck in "no data yet" — paused, so the call audio
-// is never played out at all. Audio therefore has its own <audio> element.
 function buildRemoteStream(session) {
     const mt = session.mediaTx;
     if (!mt || !session.call) return;
@@ -1839,7 +1742,6 @@ function buildRemoteStream(session) {
     session.call.remoteVideoStream = new MediaStream([mt.video.receiver.track]);
 }
 
-// Puts this call's microphone on the persistent audio sender.
 async function attachLocalMic(session) {
     const track = session.call?.localStream?.getAudioTracks()[0];
     if (!track || !session.mediaTx) throw new Error('нет микрофона');
@@ -1856,7 +1758,7 @@ function encryptCallFrame(session, chunk, controller, isVideo) {
         out.set(nonce, 0); out.set(ct, nonce.length);
         chunk.data = out.buffer;
         controller.enqueue(chunk);
-    } catch { /* drop rather than send a frame we failed to encrypt */ }
+    } catch {}
 }
 
 function decryptCallFrame(session, chunk, controller, isVideo) {
@@ -1867,28 +1769,22 @@ function decryptCallFrame(session, chunk, controller, isVideo) {
         const plain = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, buf.slice(NONCE_LEN), aad, buf.slice(0, NONCE_LEN), session.call.callRxKey);
         chunk.data = plain.buffer;
         controller.enqueue(chunk);
-    } catch { /* corrupted/foreign frame — drop silently rather than play garbage audio/video */ }
+    } catch {}
 }
 
-// ── Call lifecycle ──
-// Requests a microphone stream, preferring preferredMicDeviceId when one is
-// set. Falls back to the plain default request if the preferred device is
-// no longer available (unplugged headset, etc.) rather than failing the
-// whole call over a stale device choice.
 async function getAudioStreamWithPreference() {
     if (preferredMicDeviceId) {
         try { return await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: preferredMicDeviceId } } }); }
-        catch { /* device gone or constraint rejected — fall through to default below */ }
+        catch {}
     }
     return navigator.mediaDevices.getUserMedia({ audio: true });
 }
 
-// Same idea for the camera — see getAudioStreamWithPreference.
 async function getVideoStreamWithPreference() {
     const base = { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
     if (preferredCamDeviceId) {
         try { return await navigator.mediaDevices.getUserMedia({ video: { ...base, deviceId: { exact: preferredCamDeviceId } } }); }
-        catch { /* fall through to default below */ }
+        catch {}
     }
     return navigator.mediaDevices.getUserMedia({ video: base });
 }
@@ -1932,7 +1828,6 @@ async function onCallAccepted(session, peerId) {
         session.call.callTxKey = callTxKey;
         session.call.callRxKey = callRxKey;
 
-        // Transceivers + frame-encryption pipes first, THEN the offer (see design note).
         ensureMediaTransceivers(session, 'caller');
         await attachLocalMic(session);
         if (activeCallPeerId === peerId) { bindCallMediaElements(session); updateCallWindowVideoVisibility(session); }
@@ -1944,21 +1839,13 @@ async function onCallAccepted(session, peerId) {
     }
 }
 
-// Handles the call's SDP exchange. With persistent transceivers there is exactly
-// one exchange per call (caller offers, callee answers) — camera toggles no
-// longer renegotiate at all — and both sides go "active" right after it.
-//
-// Glare guard (kept from the perfect-negotiation pattern, in case an offer ever
-// does cross another): the non-initiator ("Bob") rolls back its own pending
-// offer and accepts the incoming one; the initiator ("Alice") ignores a
-// colliding incoming offer and lets its own win.
 async function handleCallSdp(session, peerId, sdp) {
     try {
         if (!session.call) return;
         if (sdp.type === 'offer') {
             const isPolite = !session.isInitiatorRole;
             const collision = session.peerConnection.signalingState !== 'stable';
-            if (collision && !isPolite) return; // our own in-flight offer wins instead
+            if (collision && !isPolite) return;
 
             if (collision && isPolite) {
                 await Promise.all([
@@ -1968,15 +1855,13 @@ async function handleCallSdp(session, peerId, sdp) {
             } else {
                 await session.peerConnection.setRemoteDescription(new RTCSessionDescription(sdp));
             }
-            if (!session.call) return; // call was cancelled while the offer was being applied
+            if (!session.call) return;
 
             if (!session.call.callTxKey) {
                 const { callTxKey, callRxKey } = deriveCallKeys(session, session.call.callId);
                 session.call.callTxKey = callTxKey;
                 session.call.callRxKey = callRxKey;
             }
-            // Adopt the transceivers created by the offer and attach the encryption
-            // pipes NOW — after setRemoteDescription but before createAnswer.
             ensureMediaTransceivers(session, 'callee');
             await attachLocalMic(session);
             if (activeCallPeerId === peerId) { bindCallMediaElements(session); updateCallWindowVideoVisibility(session); }
@@ -1986,7 +1871,7 @@ async function handleCallSdp(session, peerId, sdp) {
             session.dataChannel.send(JSON.stringify({ type: 'CALL_SDP', callId: session.call.callId, sdp: answer }));
             beginActiveCallState(peerId);
         } else if (sdp.type === 'answer') {
-            if (session.peerConnection.signalingState !== 'have-local-offer') return; // stale/duplicate answer
+            if (session.peerConnection.signalingState !== 'have-local-offer') return;
             await session.peerConnection.setRemoteDescription(new RTCSessionDescription(sdp));
             beginActiveCallState(peerId);
         }
@@ -1996,12 +1881,6 @@ async function handleCallSdp(session, peerId, sdp) {
     }
 }
 
-// Shared renegotiation trigger — used both for the call's very first O/A
-// exchange (from onCallAccepted) and every later one caused by a camera
-// toggle (from toggleCallVideo). Serializes against itself per-session: if
-// a renegotiation is already in flight when another is requested, the new
-// one is deferred rather than dropped or fired concurrently (which would
-// otherwise risk two local offers racing on the same peerConnection).
 async function renegotiateCall(session, peerId) {
     if (!session?.call || !session.peerConnection) return;
     if (!session.dataChannel || session.dataChannel.readyState !== 'open') return;
@@ -2025,12 +1904,6 @@ async function renegotiateCall(session, peerId) {
     }
 }
 
-// Turns the local camera on/off mid-call — purely with sender.replaceTrack(), on the
-// persistent video sender that was negotiated (with no track) when the call was set
-// up. No addTrack/removeTrack and no SDP renegotiation, so the frame-encryption pipe
-// on that sender is never disturbed, and the camera can be toggled any number of times.
-// The peer is told with VIDEO_MUTE because replaceTrack() is invisible to their WebRTC
-// stack (they would otherwise keep showing the last received frame).
 async function toggleCallVideo() {
     const peerId = activeCallPeerId;
     const session = sessions.get(peerId);
@@ -2044,13 +1917,11 @@ async function toggleCallVideo() {
     };
     try {
         if (call.videoEnabled) {
-            // ── OFF ──
             try { await session.mediaTx.video.sender.replaceTrack(null); } catch {}
-            call.localStream?.getVideoTracks().forEach(t => { t.stop(); call.localStream.removeTrack(t); }); // releases the camera/LED
+            call.localStream?.getVideoTracks().forEach(t => { t.stop(); call.localStream.removeTrack(t); });
             call.videoEnabled = false;
             sendMute(true);
         } else {
-            // ── ON ──
             let camStream;
             try {
                 camStream = await getVideoStreamWithPreference();
@@ -2058,7 +1929,7 @@ async function toggleCallVideo() {
                 showStatus('error', 'Доступ к камере запрещён или недоступна');
                 return;
             }
-            if (session.call !== call || !session.mediaTx) { camStream.getTracks().forEach(t => t.stop()); return; } // call ended while the permission prompt was open
+            if (session.call !== call || !session.mediaTx) { camStream.getTracks().forEach(t => t.stop()); return; }
             const videoTrack = camStream.getVideoTracks()[0];
             try {
                 await session.mediaTx.video.sender.replaceTrack(videoTrack);
@@ -2080,17 +1951,6 @@ async function toggleCallVideo() {
     }
 }
 
-// Browsers don't universally expose the negotiated DTLS version as a plain
-// field — this is a best-effort read of the WebRTC 'transport' stats report.
-// We deliberately do NOT use the (non-standardized, inconsistently
-// implemented) `tlsVersion` stats field some browsers expose: in practice it
-// can surface the raw hex DTLS record-layer version bytes (e.g. "FEFD") in
-// place of a real "1.2"/"1.3" string, which is unreadable. Instead we infer
-// the version purely from the negotiated cipher suite name, which IS
-// standardized: every TLS 1.3 suite name starts with TLS_AES_* or
-// TLS_CHACHA20_* per RFC 8446, and anything else WebRTC's DTLS stack
-// negotiates today is DTLS 1.2. If the cipher isn't available either we just
-// show "DTLS" with no version rather than guessing.
 async function detectDtlsVersion(peerConnection) {
     try {
         const stats = await peerConnection.getStats();
@@ -2105,19 +1965,11 @@ async function detectDtlsVersion(peerConnection) {
     return null;
 }
 
-// The data channel's own hybrid handshake (X25519 + ML-KEM-768, see
-// startCryptoHandshake/finalizeHandshake) always happens for this app — but
-// that's irrelevant to whether *this call's audio* is actually PQ-protected.
-// That only holds when the extra Insertable Streams layer is active
-// (session.call.insertableActive): its key is derived from the ratchet root,
-// which is itself seeded from the ML-KEM-768 shared secret (see
-// deriveCallKeys/mixRoot). When Insertable Streams isn't supported, the call
-// falls back to plain WebRTC DTLS-SRTP — always present, but not PQ.
 async function updateCallCryptoLabel(peerId) {
     const session = sessions.get(peerId);
     if (!session?.call || !session.peerConnection) return;
     const version = await detectDtlsVersion(session.peerConnection);
-    if (activeCallPeerId !== peerId || !session.call) return; // call may have ended while stats were pending
+    if (activeCallPeerId !== peerId || !session.call) return;
     const dtlsLabel = 'DTLS' + (version ? ' ' + version : '');
     const icon = session.call.insertableActive ? '🔐' : '🔒';
     const pqLabel = session.call.insertableActive ? ' + ML-KEM-768 для аудио' : ' (доп. слой недоступен)';
@@ -2176,11 +2028,9 @@ function acceptIncomingCall() {
             pendingIncomingCallPeer = null;
             return;
         }
-        if (!session.call) { localStream.getTracks().forEach(t => t.stop()); return; } // caller cancelled while the mic prompt was open
+        if (!session.call) { localStream.getTracks().forEach(t => t.stop()); return; }
         session.call.localStream = localStream;
         session.call.state = 'connecting';
-        // Derive the keys NOW, before the caller's offer can possibly arrive, so the
-        // receive-side pipes always find them in place from the first frame on.
         try {
             const { callTxKey, callRxKey } = deriveCallKeys(session, session.call.callId);
             session.call.callTxKey = callTxKey;
@@ -2197,7 +2047,6 @@ function acceptIncomingCall() {
         activeCallPeerId = peerId;
         session.dataChannel.send(JSON.stringify({ type: 'CALL_ACCEPT', callId: session.call.callId, supportsFrameEncryption: isInsertableStreamsSupported() }));
         showActiveCallUI(peerId);
-        // The caller sends the renegotiated SDP offer next — handled in handleCallSdp().
     })();
 }
 
@@ -2247,8 +2096,6 @@ function endCall(peerId, notifyType) {
         clearTimeout(session.call.ringTimeout);
         clearInterval(session.call.timerInterval);
         session.call.localStream?.getTracks().forEach(t => t.stop());
-        // Keep the transceivers (and their encryption pipes) for the next call — just
-        // detach the tracks so nothing is sent while idle.
         if (session.mediaTx) {
             for (const k of ['audio', 'video']) {
                 try { session.mediaTx[k].sender.replaceTrack(null).catch(() => {}); } catch {}
@@ -2325,41 +2172,29 @@ function showActiveCallUI(peerId) {
     updateCallButtonState();
 }
 
-// Keeps the persistent <audio id="remoteCallAudio"> / <video id="remoteCallVideo"> / <video id="localCallVideo">
-// elements (which live inside #callWindowOverlay but must keep playing audio
-// even while that overlay is closed/minimized — display:none on a media
-// element's ancestor does not stop its audio) pointed at the right streams.
-// Called from ontrack (remote side changed) and toggleCallVideo (local side
-// changed), and once when the call window is opened.
 function bindCallMediaElements(session) {
     const remoteAudio = document.getElementById('remoteCallAudio');
     if (remoteAudio.srcObject !== session.call.remoteAudioStream) remoteAudio.srcObject = session.call.remoteAudioStream || null;
-    if (remoteAudio.paused) remoteAudio.play().catch(() => {}); // belt and braces on top of autoplay
+    if (remoteAudio.paused) remoteAudio.play().catch(() => {});
 
     const remoteVideo = document.getElementById('remoteCallVideo');
-    remoteVideo.muted = true; // all sound comes from remoteCallAudio
+    remoteVideo.muted = true;
     if (remoteVideo.srcObject !== session.call.remoteVideoStream) remoteVideo.srcObject = session.call.remoteVideoStream || null;
     if (remoteVideo.paused) remoteVideo.play().catch(() => {});
 
     const localVideo = document.getElementById('localCallVideo');
     if (session.call.videoEnabled && session.call.localStream) {
         if (localVideo.srcObject !== session.call.localStream) localVideo.srcObject = session.call.localStream;
-        localVideo.style.display = 'block'; // see note in updateCallWindowVideoVisibility — '' would not override the CSS default
+        localVideo.style.display = 'block';
     } else {
         localVideo.srcObject = null;
         localVideo.style.display = 'none';
     }
 }
 
-// Shows the peer's video feed once it's actually arrived, otherwise falls
-// back to their avatar — covers both "they never turned their camera on"
-// and "they just turned it off mid-call".
 function updateCallWindowVideoVisibility(session) {
     session = session || sessions.get(activeCallPeerId);
     const hasRemoteVideo = !!session?.call?.remoteVideoActive;
-    // NOTE: must be an explicit value, not '' — clearing an inline style falls
-    // back to the stylesheet rule, which is itself `display:none` on this
-    // element, so '' would silently never show it.
     document.getElementById('remoteCallVideo').style.display = hasRemoteVideo ? 'block' : 'none';
     document.getElementById('callWinAvatarFallback').style.display = hasRemoteVideo ? 'none' : 'flex';
 }
@@ -2373,9 +2208,6 @@ function updateCallVideoButtonUI(session) {
     btn.title = on ? 'Выключить камеру' : 'Включить камеру';
 }
 
-// Opens the full call window on top of the chat. The call (and its media
-// elements) keep running identically whether this is open or not — this
-// only affects what's visible.
 function openCallWindow() {
     if (!activeCallPeerId) return;
     const session = sessions.get(activeCallPeerId);
@@ -2392,27 +2224,14 @@ function openCallWindow() {
 
 function closeCallWindow() { closeModal('callWindowOverlay'); }
 
-// ── Device selection ──
-// Lets the person explicitly pick which mic/camera a call uses, rather than
-// hoping the browser's default guess is right — the actual bug report this
-// solves: a headset mic present alongside a laptop's built-in one, where the
-// browser's default pick left the other side unable to hear anything.
 async function populateCallDeviceSelectors() {
     const session = sessions.get(activeCallPeerId);
     const liveAudioTrack = session?.call?.localStream?.getAudioTracks()[0] || null;
     const liveVideoTrack = session?.call?.localStream?.getVideoTracks()[0] || null;
     try {
         const devices = await navigator.mediaDevices.enumerateDevices();
-        // Some privacy-hardened browsers (Brave Shields' device-recognition
-        // protection is a known example) return entries with a blank deviceId
-        // to prevent fingerprinting via device enumeration — those can't be
-        // targeted by an `exact` constraint, so treat them as unusable rather
-        // than showing a dropdown that silently does nothing when changed.
         const mics = devices.filter(d => d.kind === 'audioinput' && d.deviceId);
         const cams = devices.filter(d => d.kind === 'videoinput' && d.deviceId);
-        // Prefer whatever the currently-live track actually reports (most
-        // accurate), falling back to the stored preference for a device not
-        // yet acquired (e.g. camera never turned on this call).
         const activeMicId = liveAudioTrack?.getSettings()?.deviceId || preferredMicDeviceId;
         const activeCamId = liveVideoTrack?.getSettings()?.deviceId || preferredCamDeviceId;
         fillDeviceSelect('micDeviceSelect', mics, 'Микрофон', activeMicId, liveAudioTrack);
@@ -2430,17 +2249,11 @@ function fillDeviceSelect(selectId, devices, fallbackLabel, currentId, liveTrack
     sel.innerHTML = '';
 
     if (!devices.length) {
-        // Nothing we can switch to — either this device type genuinely isn't
-        // present, or the browser is hiding the list (see the comment in
-        // populateCallDeviceSelectors above). If we at least have a live
-        // track, show its real label: that's always available to a page that
-        // was granted the stream, independent of enumerateDevices policy, so
-        // it's at least clear which device is actually in use right now.
         const opt = document.createElement('option');
         opt.value = '';
         if (liveTrack?.label) {
             opt.textContent = liveTrack.label;
-            sel.title = 'Браузер скрывает список устройств (например, экраны приватности Brave Shields) — показано текущее активное устройство, переключение недоступно';
+            sel.title = 'Браузер скрывает список устройств — показано текущее активное устройство, переключение недоступно';
         } else {
             opt.textContent = `${fallbackLabel}: список недоступен`;
             sel.title = 'Список устройств пуст или скрыт браузером';
@@ -2461,17 +2274,13 @@ function fillDeviceSelect(selectId, devices, fallbackLabel, currentId, liveTrack
     if (currentId && devices.some(d => d.deviceId === currentId)) sel.value = currentId;
 }
 
-// Switches the mic mid-call via RTCRtpSender.replaceTrack — this does NOT
-// require SDP renegotiation (unlike turning the camera fully on/off, which
-// adds/removes a track), so it's instant and doesn't touch the already-
-// attached Insertable Streams encryption pipeline on that sender at all.
 async function onMicDeviceChange(deviceId) {
     if (!deviceId) return;
     preferredMicDeviceId = deviceId;
     localStorage.setItem('preferredMicDeviceId', deviceId);
 
     const session = sessions.get(activeCallPeerId);
-    if (!session?.call?.localStream || !session.audioSender) return; // no live call — preference is saved for next time regardless
+    if (!session?.call?.localStream || !session.audioSender) return;
 
     try {
         const newStream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } } });
@@ -2487,9 +2296,6 @@ async function onMicDeviceChange(deviceId) {
     }
 }
 
-// Same idea for the camera — only actually swaps a live track if video is
-// currently on; otherwise this just updates the preference for the next
-// time the camera is turned on (see getVideoStreamWithPreference).
 async function onCamDeviceChange(deviceId) {
     if (!deviceId) return;
     preferredCamDeviceId = deviceId;
@@ -2506,7 +2312,7 @@ async function onCamDeviceChange(deviceId) {
         const oldTrack = session.call.localStream.getVideoTracks()[0];
         if (oldTrack) { session.call.localStream.removeTrack(oldTrack); oldTrack.stop(); }
         session.call.localStream.addTrack(newTrack);
-        bindCallMediaElements(session); // same stream object, but refresh defensively
+        bindCallMediaElements(session);
         showStatus('success', '📷 Камера переключена');
     } catch (e) {
         showStatus('error', 'Не удалось переключить камеру: ' + e.message);
@@ -2548,9 +2354,6 @@ function updateMessageStatus(msgId, newStatus) {
     const entry = messageStatusMap.get(msgId);
     if (!entry) return;
     entry.status = newStatus;
-    // Once delivery is confirmed we no longer need to be able to resend this
-    // exact message, so drop the cached copy (which, for file messages, can
-    // be holding onto real memory).
     if (newStatus === 'delivered' || newStatus === 'read') entry.resend = null;
     const el = entry.element?.querySelector('.msg-status');
     if (!el) return;
@@ -2560,13 +2363,6 @@ function updateMessageStatus(msgId, newStatus) {
     updateMsgStatus(msgId, newStatus);
 }
 
-// Marks a message as genuinely failed to deliver — called only from real
-// events (send() throwing, the data channel closing mid-send, or the
-// connection being declared lost while this message was still unacked)
-// rather than from a fixed timer, since on a slow connection "hasn't been
-// acked yet" and "failed" are not the same thing. Adds a retry (🔄) button
-// next to the existing reply/copy/delete actions when the original content
-// needed to resend is still available.
 function markMessageFailed(gId) {
     const entry = messageStatusMap.get(gId);
     if (!entry || entry.status === 'failed') return;
@@ -2587,12 +2383,23 @@ function markMessageFailed(gId) {
 }
 
 // ═══════════════════════════════════════════════════════════
-//  CHAT SEND & RECEIVE
+//  CHAT SEND, EDIT & RECEIVE
 // ═══════════════════════════════════════════════════════════
 async function chatEncrypt() {
     if (!getActiveSession()?.isMlKemReady) { showStatus('error','Канал не подключён'); return; }
     const input    = document.getElementById('chatInput');
     const text     = input.value.trim();
+
+    // Если активен режим редактирования сообщения
+    if (editingGlobalId) {
+        if (!text) { showStatus('error', 'Текст сообщения не может быть пустым'); return; }
+        const targetGId = editingGlobalId;
+        cancelEditMessage();
+        input.value = ''; autoResizeInput();
+        await sendEditedMessage(targetGId, text);
+        return;
+    }
+
     const hasFiles = chatAttachedFiles.length > 0;
     if (!text && !hasFiles) { showStatus('error','Введите сообщение или прикрепите файл'); return; }
 
@@ -2606,14 +2413,85 @@ async function chatEncrypt() {
     await composeAndSendMessage({ text, files: filesToSend, replyToGId: replyId });
 }
 
-// Core of both a normal send and a retry: builds the message, ratchet-
-// encrypts it, renders the local bubble, persists it, and hands it to
-// sendEnvelope() — marking it 'failed' (rather than leaving it stuck) if the
-// send doesn't actually make it out. Called with fresh plaintext/files every
-// time, including on retry, so a retried message is a brand-new ratchet step
-// and a brand-new message — it reappears at the bottom of the chat like any
-// other freshly-sent message rather than trying to reuse a possibly-already-
-// consumed ratchet position.
+// Отправка отредактированного текста через защищённый Double Ratchet канал
+async function sendEditedMessage(targetGId, newText) {
+    const session = getActiveSession();
+    if (!session?.isMlKemReady) { showStatus('error', 'Канал не подключён'); return; }
+
+    try {
+        const metadata   = { gId: crypto.randomUUID(), editGId: targetGId, txt: newText };
+        const rData      = RatchetOps.ratchetEncrypt(session.ratchetState);
+        const plainBytes = packPayload(metadata);
+        const ctB64      = await encryptPayload(plainBytes, AAD_MESSAGE, rData.mk);
+        const envelope   = buildEnvelope('edit', ctB64, rData.header);
+
+        applyMessageEditLocally(targetGId, newText);
+        await updateMsgTextInDB(targetGId, newText);
+
+        const ok = await sendEnvelope(session, envelope, false);
+        if (!ok) showStatus('error', 'Не удалось доставить изменение собеседнику');
+    } catch (e) {
+        showStatus('error', 'Ошибка редактирования: ' + e.message);
+    }
+}
+
+function applyMessageEditLocally(gId, newText) {
+    const localId = globalToLocalMap.get(gId);
+    if (localId) {
+        const bubble = document.getElementById('msg-' + localId);
+        if (bubble) {
+            bubble._decryptedText = newText;
+            let textEl = bubble.querySelector('.msg-text');
+            if (!textEl) {
+                textEl = document.createElement('div');
+                textEl.className = 'msg-text';
+                const meta = bubble.querySelector('.msg-meta');
+                bubble.insertBefore(textEl, meta);
+            }
+            textEl.textContent = newText;
+
+            const metaEl = bubble.querySelector('.msg-meta');
+            if (metaEl && !metaEl.querySelector('.msg-edited-mark')) {
+                const mark = document.createElement('span');
+                mark.className = 'msg-edited-mark';
+                mark.textContent = '✎ (ред.)';
+                metaEl.insertBefore(mark, metaEl.firstChild);
+            }
+        }
+    }
+    if (replyInfoCache.has(gId)) {
+        const cached = replyInfoCache.get(gId);
+        cached.preview = newText.slice(0, 60);
+    }
+}
+
+function startEditMessage(gId) {
+    const localId = globalToLocalMap.get(gId);
+    if (!localId) return;
+    const bubble = document.getElementById('msg-' + localId);
+    if (!bubble || !bubble.classList.contains('msg-mine')) return;
+
+    const currentText = bubble._decryptedText || bubble.querySelector('.msg-text')?.textContent || '';
+    if (!currentText) return;
+
+    cancelReply();
+    editingGlobalId = gId;
+    document.getElementById('editBarText').textContent = currentText;
+    document.getElementById('chatEditBar').classList.add('show');
+
+    const input = document.getElementById('chatInput');
+    input.value = currentText;
+    autoResizeInput();
+    input.focus();
+}
+
+function cancelEditMessage() {
+    editingGlobalId = null;
+    document.getElementById('chatEditBar')?.classList.remove('show');
+    const input = document.getElementById('chatInput');
+    if (input) { input.value = ''; autoResizeInput(); }
+}
+
 async function composeAndSendMessage({ text, files, replyToGId }) {
     const session = getActiveSession();
     if (!session?.isMlKemReady) { showStatus('error','Канал не подключён'); return null; }
@@ -2677,9 +2555,6 @@ async function composeAndSendMessage({ text, files, replyToGId }) {
     }
 }
 
-// Retries a failed message: removes the old failed bubble/record entirely
-// and re-sends the same text/attachments as a fresh message, which lands at
-// the bottom of the chat like any newly-sent message.
 async function retryMessage(gId) {
     const entry = messageStatusMap.get(gId);
     if (!entry?.resend) { showStatus('error','Не удалось повторить отправку — исходные данные недоступны'); return; }
@@ -2702,10 +2577,6 @@ async function receiveMessage(session, peerId, envelopeB64) {
         if (!env) throw new Error("Неверный конверт");
         if (!env.rh) throw new Error("Нет заголовка Ratchet");
 
-        // Silent ratchet-priming packet (see sendRatchetPrimer): run it through
-        // the ratchet and MAC-verify it like any other message so a forged
-        // packet can't desync the ratchet, but never show/store/ack it — it
-        // carries no user content at all.
         if (env.type === 'sys') {
             const rRes = RatchetOps.ratchetDecryptTentative(session.ratchetState, env.rh);
             await decryptPayload(env.ct, AAD_SYS, rRes.mk);
@@ -2719,6 +2590,18 @@ async function receiveMessage(session, peerId, envelopeB64) {
         const res  = await decryptPayload(env.ct, aadPrefix, rRes.mk);
         RatchetOps.commitState(session, rRes.tentativeState, rRes.skipKeyToRemove);
 
+        // Зашифрованное редактирование сообщения
+        if (env.type === 'edit') {
+            const metadata = unpackPayload(res.data).metadata;
+            if (metadata.editGId && typeof metadata.txt === 'string') {
+                if (activeContactId === peerId) {
+                    applyMessageEditLocally(metadata.editGId, metadata.txt);
+                }
+                await updateMsgTextInDB(metadata.editGId, metadata.txt);
+            }
+            return;
+        }
+
         let metadata, filesInfo = null;
         if (env.type === 'file') {
             const unpacked = unpackMultiPayload(res.data);
@@ -2731,11 +2614,6 @@ async function receiveMessage(session, peerId, envelopeB64) {
             metadata = unpackPayload(res.data).metadata;
         }
 
-        // Only draw the bubble if this peer's chat is actually the one open right now —
-        // it still gets decrypted, persisted and acked either way. Note that by the
-        // time we get here the *entire* envelope — every bundled attachment — has
-        // already arrived and been reassembled (see handleChunk), so a multi-photo
-        // message is only ever rendered once, complete, never partially.
         if (activeContactId === peerId) {
             addMessageBubble({ side:'friend', globalId:metadata.gId,
                 text: metadata.txt || null, filesInfo, timeCheck: res.timeCheck,
@@ -2772,19 +2650,9 @@ function sendAckAndRead(session, msgId) {
     }, 400);
 }
 
-// Returns true once the whole envelope has actually been handed off to the
-// data channel, false if it didn't make it (channel closed mid-send, or a
-// send() call itself threw). The caller uses this to mark the message
-// 'failed' (with a retry button) instead of leaving it stuck on a checkmark
-// that never resolves either way.
 async function sendEnvelope(session, envelope, isFile) {
     if (!session?.dataChannel || session.dataChannel.readyState !== 'open') return false;
 
-    // bufferedamountlow is not equally reliable across all browser/WebRTC
-    // implementations, so it is used as the fast path and backed by polling.
-    // Crucially, the timeout below is a *stall timeout*, not a whole-transfer
-    // timeout: a 6–20 MB transfer may legitimately take a long time on a slow
-    // connection and must not be killed merely because of its total duration.
     async function waitForDrain() {
         while (true) {
             const dc = session.dataChannel;
@@ -2823,8 +2691,6 @@ async function sendEnvelope(session, envelope, isFile) {
                         finish(true);
                         return;
                     }
-                    // Any decrease means the browser is actually draining the
-                    // queue. Reset the stall clock even if the decrease is tiny.
                     if (amount < lastAmount) {
                         lastAmount = amount;
                         lastProgressAt = Date.now();
@@ -2922,14 +2788,6 @@ function handleChunk(session, peerId, msg) {
 // ═══════════════════════════════════════════════════════════
 //  UI — CHAT BUBBLES
 // ═══════════════════════════════════════════════════════════
-// opts.filesInfo, when present, is an array of one or more
-// { name, size, type, mediaData?, downloadData? } — one entry per attachment
-// bundled into this message. mediaData/downloadData are the raw bytes, when
-// available (always for a message we're sending; also for a message we just
-// received in full — see receiveMessage — but not for stubs rebuilt from
-// history on reload, since raw attachment bytes aren't persisted to
-// IndexedDB). A single attachment renders like before; two or more render as
-// a compact gallery grid.
 function addMessageBubble(opts) {
     const container = document.getElementById('chatMessages');
     const empty = container.querySelector('.chat-empty');
@@ -2968,10 +2826,6 @@ function addMessageBubble(opts) {
             const verified = rawData ? getVerifiedMediaType(rawData) : null;
             let cat        = verified ? SAFE_MEDIA_TYPES[verified] : null;
             const isSafe   = !!(cat && rawData && !containsScriptContent(rawData));
-            // Voice notes are recorded as audio/webm, but WebM's container magic
-            // bytes look identical whether or not there's a video track, so the
-            // byte-sniffed type alone can't tell them apart from a video/webm —
-            // fall back to the filename convention used for recorded voice notes.
             if (isSafe && cat === 'video' && f.name?.includes('Voice_')) cat = 'audio';
 
             if (isSafe && (cat === 'image' || cat === 'video')) {
@@ -3008,10 +2862,13 @@ function addMessageBubble(opts) {
     if (opts.text) html += `<div class="msg-text">${escapeHtml(opts.text)}</div>`;
     if (opts.timeCheck?.warning) html += `<div class="msg-sig-warn">${escapeHtml(opts.timeCheck.message)}</div>`;
 
+    const editedHtml = opts.edited ? `<span class="msg-edited-mark">✎ (ред.)</span>` : '';
     const statusHtml = opts.side === 'mine' ? `<span class="msg-status">✓</span>` : '';
-    html += `<div class="msg-meta"><span>${formatTime(new Date())}</span>${statusHtml}</div>`;
+    const timeStr    = opts.ts ? formatTime(new Date(opts.ts)) : formatTime(new Date());
+    html += `<div class="msg-meta">${editedHtml}<span>${timeStr}</span>${statusHtml}</div>`;
 
     if (!opts.filesInfo?.length && opts.text) html += `<button class="msg-action-btn" data-action="copy" data-msg-id="${msgId}">📋</button>`;
+    if (opts.side === 'mine' && opts.text && opts.globalId) html += `<button class="msg-action-btn" data-action="edit-msg" data-target="${escapeHtml(opts.globalId)}" title="Редактировать">✏️</button>`;
     html += `<button class="msg-action-btn" data-action="reply" data-target="${escapeHtml(opts.globalId || String(msgId))}">↩️</button>`;
     if (opts.globalId) html += `<button class="msg-action-btn" data-action="delete-msg" data-target="${escapeHtml(opts.globalId)}">🗑️</button>`;
     if (downloadFiles.length) html += `<button class="msg-action-btn" data-action="download" data-msg-id="${msgId}">💾</button>`;
@@ -3063,6 +2920,7 @@ function registerMessageInCache(gId, side, text, fileName, fileCount = 0) {
 }
 
 function setReplyTo(gId) {
+    cancelEditMessage();
     replyToGlobalId = gId;
     document.getElementById('replyBarSender').textContent = getMessageSender(gId);
     document.getElementById('replyBarText').textContent   = getMessagePreview(gId);
@@ -3137,6 +2995,7 @@ async function executeDeleteMessage() {
 }
 
 async function deleteMessageLocally(gId, fromPeer) {
+    if (editingGlobalId === gId) cancelEditMessage();
     const localId = globalToLocalMap.get(gId);
     if (localId) {
         const el = document.getElementById('msg-' + localId);
@@ -3155,8 +3014,6 @@ async function copyDecryptedText(id) {
 function downloadFileFromMsg(id) {
     const el = document.getElementById('msg-'+id);
     if (!el?._downloadFiles?.length) return;
-    // Staggered so the browser doesn't treat several near-simultaneous
-    // downloads as a popup-blockable burst when a message bundles several files.
     el._downloadFiles.forEach((f, i) => {
         setTimeout(() => {
             const url = URL.createObjectURL(new Blob([f.data], { type: f.type || 'application/octet-stream' }));
@@ -3375,14 +3232,13 @@ async function openChat(contactId, connectAutomatically = false) {
 
     const history = await loadHistory(contactId);
     for (const m of history) {
-        // fileMeta is stored as an array going forward (one entry per bundled
-        // attachment); normalize older single-object records from before
-        // multi-attachment support so history reload doesn't choke on them.
         const filesArr = m.fileMeta ? (Array.isArray(m.fileMeta) ? m.fileMeta : [m.fileMeta]) : null;
         addMessageBubble({
             side:      m.direction === 'out' ? 'mine' : 'friend',
             globalId:  m.gId,
             text:      m.text || null,
+            edited:    !!m.edited,
+            ts:        m.ts,
             filesInfo: filesArr ? filesArr.map(f => ({ name: f.name, size: 0, type: '' })) : null
         });
     }
@@ -3424,14 +3280,22 @@ function clearChatDOM() {
     globalToLocalMap.clear();
     replyInfoCache.clear();
     cancelReply();
+    cancelEditMessage();
     clearAttachedFiles();
 }
 
-function clearChat() {
+function requestClearChat() {
+    if (!activeContactId) return;
+    openModal('confirmClearChatOverlay');
+}
+
+function executeClearChatConfirmed() {
+    closeModal('confirmClearChatOverlay');
     clearChatDOM();
     if (activeContactId) {
         dbClearMessages(activeContactId);
         updateChatEmptyState();
+        showStatus('info', '🧹 История чата очищена локально');
     }
 }
 
@@ -3447,7 +3311,7 @@ function hideSidebar()  { document.getElementById('sidebar').classList.add('hidd
 function showSidebar()  { document.getElementById('sidebar').classList.remove('hidden-mobile'); }
 
 // ═══════════════════════════════════════════════════════════
-//  THEME
+//  THEME & PRIVACY SETTINGS
 // ═══════════════════════════════════════════════════════════
 function setTheme(name) {
     const html = document.documentElement;
@@ -3462,6 +3326,24 @@ function loadTheme() {
     let theme = localStorage.getItem('theme');
     if (!theme) theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'midnight' : 'ocean';
     setTheme(theme);
+}
+
+function setRequestPrivacy(val) {
+    requestPrivacy = val || 'all';
+    localStorage.setItem('requestPrivacy', requestPrivacy);
+    dbPut('settings', { key: 'requestPrivacy', value: requestPrivacy });
+}
+
+async function loadPrivacySetting() {
+    const stored = await dbGet('settings', 'requestPrivacy');
+    if (stored?.value) {
+        requestPrivacy = stored.value;
+        localStorage.setItem('requestPrivacy', requestPrivacy);
+    } else {
+        requestPrivacy = localStorage.getItem('requestPrivacy') || 'all';
+    }
+    const sel = document.getElementById('requestPrivacySelect');
+    if (sel) sel.value = requestPrivacy;
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3502,6 +3384,9 @@ async function connectToId() {
     const targetId = document.getElementById('addContactId').value.trim().toUpperCase();
     if (targetId.length < 8) { document.getElementById('addContactLog').innerHTML = '<div class="status-pill error">Введите корректный ID</div>'; return; }
     if (targetId === myIdentity.shortId) { document.getElementById('addContactLog').innerHTML = '<div class="status-pill error">Нельзя подключиться к себе</div>'; return; }
+
+    // Помечаем как исходящий запрос до открытия чата
+    outboundPendingPeers.add(targetId);
 
     if (!contacts.has(targetId)) {
         await saveContact({ shortId: targetId, ikPub:'', nickname: null, verified:false, addedAt: Date.now(), lastSeenAt: Date.now() });
@@ -3667,7 +3552,7 @@ async function exportBackup() {
                 nickname: myIdentity.nickname
             },
             contacts: [...contacts.values()],
-            messages: allMsgs.map(m => ({ gId:m.gId, contactId:m.contactId, direction:m.direction, text:m.text, fileMeta:m.fileMeta, ts:m.ts, status:m.status, replyToGId:m.replyToGId }))
+            messages: allMsgs.map(m => ({ gId:m.gId, contactId:m.contactId, direction:m.direction, text:m.text, edited:!!m.edited, fileMeta:m.fileMeta, ts:m.ts, status:m.status, replyToGId:m.replyToGId }))
         };
 
         const salt     = sodium.randombytes_buf(sodium.crypto_pwhash_SALTBYTES);
@@ -3728,7 +3613,10 @@ async function importBackup(inputEl) {
 // ═══════════════════════════════════════════════════════════
 //  DESTROY ALL DATA
 // ═══════════════════════════════════════════════════════════
-function destroyAllData() { openModal('confirmDestroyOverlay'); }
+function destroyAllData() {
+    closeModal('settingsOverlay');
+    openModal('confirmDestroyOverlay');
+}
 
 async function executeDestroyAllData() {
     closeModal('confirmDestroyOverlay');
@@ -3753,6 +3641,8 @@ async function executeDestroyAllData() {
 
 function openSettingsModal() {
     document.getElementById('appLockToggle').checked = myIdentity?.appLockEnabled || false;
+    const privacySel = document.getElementById('requestPrivacySelect');
+    if (privacySel) privacySel.value = requestPrivacy;
     const storedTheme = localStorage.getItem('theme') || 'ocean';
     document.querySelectorAll('.theme-dot-btn').forEach(b => b.classList.toggle('active', b.dataset.theme === storedTheme));
     openModal('settingsOverlay');
@@ -3771,13 +3661,11 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ═══════════════════════════════════════════════════════════
-//  EVENT WIRING (replaces the old inline onclick="" attributes
-//  now that CSP script-src no longer allows 'unsafe-inline')
+//  EVENT WIRING
 // ═══════════════════════════════════════════════════════════
 function wireChatMessagesDelegation() {
     const container = document.getElementById('chatMessages');
 
-    // Click delegation for reply-preview / image / copy / reply / delete / download buttons
     container.addEventListener('click', e => {
         const target = e.target.closest('[data-action]');
         if (!target) return;
@@ -3785,13 +3673,13 @@ function wireChatMessagesDelegation() {
         if (action === 'scroll-to')      scrollToMessage(target.dataset.target);
         else if (action === 'view-image') window.open(target.src, '_blank');
         else if (action === 'copy')       copyDecryptedText(target.dataset.msgId);
+        else if (action === 'edit-msg')   startEditMessage(target.dataset.target);
         else if (action === 'reply')      setReplyTo(target.dataset.target);
         else if (action === 'delete-msg') requestDeleteMessage(target.dataset.target);
         else if (action === 'download')   downloadFileFromMsg(target.dataset.msgId);
         else if (action === 'retry')      retryMessage(target.dataset.target);
     });
 
-    // Change delegation for the per-voice-message playback-speed <select>
     container.addEventListener('change', e => {
         if (e.target.dataset.action === 'set-speed') {
             const audio = e.target.previousElementSibling;
@@ -3808,19 +3696,19 @@ function wireStaticButtons() {
 
     document.getElementById('chatBackBtn').addEventListener('click', showSidebar);
     document.getElementById('btnFingerprint').addEventListener('click', showFingerprintModal);
-    document.getElementById('btnClearChat').addEventListener('click', clearChat);
+    document.getElementById('btnClearChat').addEventListener('click', requestClearChat);
+    document.getElementById('btnCancelClearChat')?.addEventListener('click', () => closeModal('confirmClearChatOverlay'));
+    document.getElementById('btnConfirmClearChat')?.addEventListener('click', executeClearChatConfirmed);
 
     document.getElementById('btnStartCall').addEventListener('click', () => { if (activeContactId) startCall(activeContactId); });
     document.getElementById('btnAcceptCall').addEventListener('click', acceptIncomingCall);
     document.getElementById('btnRejectCall').addEventListener('click', rejectIncomingCall);
     document.getElementById('btnCancelOutgoingCall').addEventListener('click', cancelOutgoingCall);
 
-    // Call bar is now just a button that opens the full call window; every
-    // actual control (mute, camera, volume, hangup) lives inside that window.
     document.getElementById('callActiveBar').addEventListener('click', openCallWindow);
     document.getElementById('btnMinimizeCall').addEventListener('click', closeCallWindow);
     document.getElementById('callWindowOverlay').addEventListener('click', e => {
-        if (e.target === e.currentTarget) closeCallWindow(); // backdrop click minimizes, doesn't hang up
+        if (e.target === e.currentTarget) closeCallWindow();
     });
     document.getElementById('btnToggleMuteWin').addEventListener('click', toggleCallMute);
     document.getElementById('btnToggleVideoWin').addEventListener('click', toggleCallVideo);
@@ -3837,6 +3725,7 @@ function wireStaticButtons() {
     document.getElementById('btnRequestDeleteChat').addEventListener('click', requestDeleteChat);
 
     document.getElementById('btnCancelReply').addEventListener('click', cancelReply);
+    document.getElementById('btnCancelEdit')?.addEventListener('click', cancelEditMessage);
     document.getElementById('chatFilesPreview').addEventListener('click', e => {
         const btn = e.target.closest('[data-action="remove-attachment"]');
         if (btn) removeAttachedFile(parseInt(btn.dataset.index, 10));
@@ -3858,7 +3747,6 @@ function wireStaticButtons() {
     document.getElementById('btnAcceptRequest').addEventListener('click', acceptConnectionRequest);
 
     document.getElementById('btnCloseFpModal').addEventListener('click', () => closeModal('fpModalOverlay'));
-    // Restore backdrop-click-to-close (only the fingerprint modal had this in the original)
     document.getElementById('fpModalOverlay').addEventListener('click', e => {
         if (e.target === e.currentTarget) closeModal('fpModalOverlay');
     });
@@ -3868,6 +3756,7 @@ function wireStaticButtons() {
         if (btn?.dataset.theme) setTheme(btn.dataset.theme);
     });
 
+    document.getElementById('requestPrivacySelect')?.addEventListener('change', e => setRequestPrivacy(e.target.value));
     document.getElementById('appLockToggle').addEventListener('change', e => toggleAppLock(e.target.checked));
 
     document.getElementById('btnExportBackup').addEventListener('click', exportBackup);
@@ -3892,8 +3781,6 @@ function wireStaticButtons() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-    // Wire up all buttons first, regardless of sodium/init outcome below,
-    // so the UI (modals, theme switcher, etc.) never ends up totally dead.
     wireStaticButtons();
 
     document.getElementById('chatFileInput').addEventListener('change', e => { if (e.target.files.length) attachFiles(e.target.files); });
@@ -3901,6 +3788,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const ci = document.getElementById('chatInput');
     ci.addEventListener('input', () => { autoResizeInput(); onChatInputTyping(); });
     ci.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && editingGlobalId) { e.preventDefault(); cancelEditMessage(); return; }
         if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 640) { e.preventDefault(); chatEncrypt(); }
     });
     ci.addEventListener('paste', async e => {
@@ -3927,6 +3815,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     db = await openDB();
     loadTheme();
+    await loadPrivacySetting();
     const isFirstLaunch = await loadOrCreateIdentity();
 
     if (isFirstLaunch) {
