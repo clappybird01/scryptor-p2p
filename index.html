@@ -878,7 +878,7 @@
     <div class="sidebar" id="sidebar">
         <div class="sidebar-header">
             <div class="sidebar-title-row">
-                <div class="sidebar-title">🔐 Scryptor <span class="badge">v2.3 beta</span></div>
+                <div class="sidebar-title">🔐 Scryptor <span class="badge">v2.3</span></div>
                 <div class="sidebar-actions">
                     <button class="icon-btn" id="btnAddContactBtn" title="Добавить контакт">➕</button>
                     <button class="icon-btn" id="btnSettingsBtn" title="Настройки">⚙️</button>
@@ -1204,6 +1204,19 @@
         <div class="modal-btns">
             <button class="btn btn-outline" id="btnPasswordCancel">Отмена</button>
             <button class="btn btn-primary" id="btnPasswordOk">OK</button>
+        </div>
+    </div>
+</div>
+
+<!-- ══ FORGOT PASSWORD MODAL ══ -->
+<div class="modal-overlay" id="forgotPasswordOverlay">
+    <div class="modal modal-center" style="border:2px solid var(--danger-color);">
+        <div class="modal-icon" style="color:var(--danger-color);">🔑</div>
+        <div class="modal-title" style="color:var(--danger-color);">Восстановление невозможно</div>
+        <div class="modal-sub">Локальный пароль используется для криптографического шифрования ваших ключей (Argon2id) и нигде не хранится — восстановить его невозможно.<br><br>Вы можете <b>сбросить свой профиль</b> для создания нового аккаунта, однако все текущие ключи, контакты и история переписки будут <b>безвозвратно утеряны</b>.</div>
+        <div class="modal-btns">
+            <button class="btn btn-outline" id="btnCancelForgotReset">Назад к вводу</button>
+            <button class="btn btn-danger" id="btnConfirmForgotReset">🔥 Сбросить профиль</button>
         </div>
     </div>
 </div>

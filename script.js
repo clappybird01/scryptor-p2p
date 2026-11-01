@@ -176,6 +176,7 @@ let isTypingSent  = false;
 let typingTimer   = null;
 
 let passwordModalResolve = null;
+let passwordModalMode    = null;
 let msgIdToDelete = null;
 
 // ── Voice call UI state ──
@@ -489,10 +490,10 @@ async function persistIdentity() {
 
 async function unlockWithPassword(stored) {
     return new Promise((resolve) => {
-        openPasswordModal('unlock', async (pwd) => {
+        openPasswordModal('startup_unlock', async (pwd) => {
             try {
                 const vaultMeta = await dbGet('settings', 'vaultMeta');
-                if (!vaultMeta) { closeModal('passwordOverlay'); resolve(); return; }
+                if (!vaultMeta) { closeModal('passwordOverlay'); resolve(); return true; }
                 const salt = new Uint8Array(base64ToArrayBuffer(vaultMeta.salt));
                 await sodium.ready;
                 const rawKey = sodium.crypto_pwhash(
@@ -509,9 +510,15 @@ async function unlockWithPassword(stored) {
                 appLockKey = rawKey;
                 closeModal('passwordOverlay');
                 resolve();
+                return true;
             } catch(e) {
-                document.getElementById('passwordError').textContent = 'Неверный пароль';
-                document.getElementById('passwordError').style.display = 'block';
+                const errEl = document.getElementById('passwordError');
+                errEl.textContent = 'Неверный пароль. Попробуйте ещё раз.';
+                errEl.style.display = 'block';
+                const inp = document.getElementById('passwordInput');
+                inp.select();
+                inp.focus();
+                return false; // оставляем окно открытым
             }
         }, false);
     });
@@ -1600,11 +1607,16 @@ async function sendRatchetPrimer(session) {
 
 function switchToChat(peerId) {
     const session = sessions.get(peerId);
-    if (session) session.isMlKemReady = true;
+    if (session) {
+        session.isMlKemReady = true;
+        session.isReconnecting = false;
+        session.connectionLostNotified = false;
+    }
     renderContactsList();
 
     if (activeContactId === peerId) {
         updateChatHeader();
+        showPeerStatus('idle'); // убираем зависшую надпись «🔄 Переподключение...»
         document.getElementById('connectPanel').style.display = 'none';
         showStatus('success', '🔐 P2P шифрованный канал установлен!');
         resendPendingAcknowledgements(peerId);
@@ -2454,7 +2466,8 @@ function applyMessageEditLocally(gId, newText) {
             if (metaEl && !metaEl.querySelector('.msg-edited-mark')) {
                 const mark = document.createElement('span');
                 mark.className = 'msg-edited-mark';
-                mark.textContent = '✎ (ред.)';
+                mark.title = 'Отредактировано';
+                mark.textContent = '✎';
                 metaEl.insertBefore(mark, metaEl.firstChild);
             }
         }
@@ -2862,7 +2875,7 @@ function addMessageBubble(opts) {
     if (opts.text) html += `<div class="msg-text">${escapeHtml(opts.text)}</div>`;
     if (opts.timeCheck?.warning) html += `<div class="msg-sig-warn">${escapeHtml(opts.timeCheck.message)}</div>`;
 
-    const editedHtml = opts.edited ? `<span class="msg-edited-mark">✎ (ред.)</span>` : '';
+    const editedHtml = opts.edited ? `<span class="msg-edited-mark" title="Отредактировано">✎</span>` : '';
     const statusHtml = opts.side === 'mine' ? `<span class="msg-status">✓</span>` : '';
     const timeStr    = opts.ts ? formatTime(new Date(opts.ts)) : formatTime(new Date());
     html += `<div class="msg-meta">${editedHtml}<span>${timeStr}</span>${statusHtml}</div>`;
@@ -3267,6 +3280,10 @@ function updateChatHeader() {
     if (session?.isMlKemReady) {
         statusEl.textContent = '🔒 Зашифровано · P2P';
         document.getElementById('connectPanel').style.display = 'none';
+        const peerBar = document.getElementById('peerStatusBar');
+        if (peerBar && (peerBar.textContent.includes('Переподключение') || peerBar.textContent.includes('потеряно'))) {
+            showPeerStatus('idle');
+        }
     } else {
         statusEl.textContent = '⚪ Не подключено';
     }
@@ -3503,7 +3520,14 @@ function askPassword(mode) {
 }
 
 function openPasswordModal(mode, callback, showConfirm = false) {
-    const titles = { create:'Создайте пароль', unlock:'Введите пароль', backup_export:'Пароль для бэкапа', backup_import:'Пароль от бэкапа' };
+    passwordModalMode = mode;
+    const titles = {
+        create:        'Создайте пароль',
+        unlock:        'Введите пароль',
+        startup_unlock:'Введите пароль',
+        backup_export: 'Пароль для бэкапа',
+        backup_import: 'Пароль от бэкапа'
+    };
     document.getElementById('passwordModalIcon').textContent  = mode === 'create' ? '🔒' : '🔑';
     document.getElementById('passwordModalTitle').textContent = titles[mode] || 'Введите пароль';
     document.getElementById('passwordModalSub').textContent   = mode === 'create' ? 'Используется для шифрования ваших ключей' : 'Для расшифровки данных';
@@ -3511,26 +3535,65 @@ function openPasswordModal(mode, callback, showConfirm = false) {
     document.getElementById('passwordConfirm').value  = '';
     document.getElementById('passwordError').style.display = 'none';
     document.getElementById('passwordConfirm').style.display = showConfirm ? '' : 'none';
+
+    const cancelBtn = document.getElementById('btnPasswordCancel');
+    if (cancelBtn) {
+        cancelBtn.textContent = mode === 'startup_unlock' ? 'Забыли пароль?' : 'Отмена';
+    }
+
     passwordModalResolve = callback;
     openModal('passwordOverlay');
+    setTimeout(() => document.getElementById('passwordInput')?.focus(), 50);
 }
 
-function confirmPasswordModal() {
+async function confirmPasswordModal() {
     const pwd = document.getElementById('passwordInput').value;
     const confirm = document.getElementById('passwordConfirm');
+    const errEl = document.getElementById('passwordError');
     if (confirm.style.display !== 'none' && pwd !== confirm.value) {
-        document.getElementById('passwordError').textContent = 'Пароли не совпадают';
-        document.getElementById('passwordError').style.display = 'block';
+        errEl.textContent = 'Пароли не совпадают';
+        errEl.style.display = 'block';
         return;
     }
-    if (!pwd) { document.getElementById('passwordError').textContent = 'Введите пароль'; document.getElementById('passwordError').style.display = 'block'; return; }
+    if (!pwd) {
+        errEl.textContent = 'Введите пароль';
+        errEl.style.display = 'block';
+        return;
+    }
+
+    // При стартовой разблокировке НЕ закрываем модалку заранее:
+    // сначала проверяем пароль через callback, и если он неверный — остаёмся в окне и показываем ошибку!
+    if (passwordModalMode === 'startup_unlock' && passwordModalResolve) {
+        await passwordModalResolve(pwd);
+        return;
+    }
+
     closeModal('passwordOverlay');
-    if (passwordModalResolve) { passwordModalResolve(pwd); passwordModalResolve = null; }
+    if (passwordModalResolve) {
+        const cb = passwordModalResolve;
+        passwordModalResolve = null;
+        cb(pwd);
+    }
 }
 
 function cancelPasswordModal() {
+    if (passwordModalMode === 'startup_unlock') {
+        closeModal('passwordOverlay');
+        openModal('forgotPasswordOverlay');
+        return;
+    }
     closeModal('passwordOverlay');
-    if (passwordModalResolve) { passwordModalResolve(null); passwordModalResolve = null; }
+    if (passwordModalResolve) {
+        const cb = passwordModalResolve;
+        passwordModalResolve = null;
+        cb(null);
+    }
+}
+
+function backToPasswordFromForgot() {
+    closeModal('forgotPasswordOverlay');
+    openModal('passwordOverlay');
+    setTimeout(() => document.getElementById('passwordInput')?.focus(), 50);
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3767,6 +3830,17 @@ function wireStaticButtons() {
 
     document.getElementById('btnPasswordCancel').addEventListener('click', cancelPasswordModal);
     document.getElementById('btnPasswordOk').addEventListener('click', confirmPasswordModal);
+    document.getElementById('passwordInput').addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); confirmPasswordModal(); }
+    });
+    document.getElementById('passwordConfirm').addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); confirmPasswordModal(); }
+    });
+    document.getElementById('btnCancelForgotReset')?.addEventListener('click', backToPasswordFromForgot);
+    document.getElementById('btnConfirmForgotReset')?.addEventListener('click', () => {
+        closeModal('forgotPasswordOverlay');
+        executeDestroyAllData();
+    });
 
     document.getElementById('btnCancelDeleteMsg').addEventListener('click', () => closeModal('confirmDeleteMsgOverlay'));
     document.getElementById('btnConfirmDeleteMsg').addEventListener('click', executeDeleteMessage);
