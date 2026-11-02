@@ -2499,10 +2499,13 @@ function startEditMessage(gId) {
 }
 
 function cancelEditMessage() {
+    const wasEditing = editingGlobalId !== null;
     editingGlobalId = null;
     document.getElementById('chatEditBar')?.classList.remove('show');
-    const input = document.getElementById('chatInput');
-    if (input) { input.value = ''; autoResizeInput(); }
+    if (wasEditing) {
+        const input = document.getElementById('chatInput');
+        if (input) { input.value = ''; autoResizeInput(); }
+    }
 }
 
 async function composeAndSendMessage({ text, files, replyToGId }) {
@@ -2933,7 +2936,7 @@ function registerMessageInCache(gId, side, text, fileName, fileCount = 0) {
 }
 
 function setReplyTo(gId) {
-    cancelEditMessage();
+    if (editingGlobalId) cancelEditMessage();
     replyToGlobalId = gId;
     document.getElementById('replyBarSender').textContent = getMessageSender(gId);
     document.getElementById('replyBarText').textContent   = getMessagePreview(gId);
@@ -3854,7 +3857,28 @@ function wireStaticButtons() {
     wireChatMessagesDelegation();
 }
 
+// Синхронизация реальной видимой высоты экрана на iOS (Safari / Chrome / PWA)
+// чтобы ни адресная строка, ни клавиатура, ни safe-area не выталкивали шапку и поле ввода за экран
+function setupViewportHeightSync() {
+    const updateAppHeight = () => {
+        const vv = window.visualViewport;
+        const height = vv ? vv.height : window.innerHeight;
+        document.documentElement.style.setProperty('--app-height', `${height}px`);
+        if (vv && vv.offsetTop > 0) {
+            window.scrollTo(0, 0);
+        }
+    };
+    updateAppHeight();
+    window.addEventListener('resize', updateAppHeight);
+    window.addEventListener('orientationchange', () => setTimeout(updateAppHeight, 100));
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', updateAppHeight);
+        window.visualViewport.addEventListener('scroll', updateAppHeight);
+    }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
+    setupViewportHeightSync();
     wireStaticButtons();
 
     document.getElementById('chatFileInput').addEventListener('change', e => { if (e.target.files.length) attachFiles(e.target.files); });

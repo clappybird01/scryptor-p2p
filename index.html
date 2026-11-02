@@ -119,23 +119,33 @@
         }
 
         * { box-sizing: border-box; }
+        html, body {
+            height: 100%;
+            height: var(--app-height, 100dvh);
+            width: 100%;
+            margin: 0; padding: 0;
+            overflow: hidden;
+            position: fixed;
+            inset: 0;
+            -webkit-text-size-adjust: 100%;
+        }
         body {
             font-family: system-ui, -apple-system, sans-serif;
-            margin: 0; padding: 0;
             background: var(--bg-gradient);
             background-attachment: fixed;
             color: var(--text-color);
             transition: background 0.4s, color 0.4s;
-            min-height: 100vh;
-            overflow: hidden;
         }
 
         /* ── APP SHELL ── */
         .app-shell {
             display: flex;
-            height: 100vh;
-            width: 100vw;
+            height: 100%;
+            height: var(--app-height, 100dvh);
+            width: 100%;
             overflow: hidden;
+            padding-left: env(safe-area-inset-left, 0px);
+            padding-right: env(safe-area-inset-right, 0px);
         }
 
         /* ── SIDEBAR ── */
@@ -150,9 +160,10 @@
             border-right: 1px solid var(--border-color);
             flex-shrink: 0;
             transition: width 0.25s ease;
+            padding-bottom: env(safe-area-inset-bottom, 0px);
         }
         .sidebar-header {
-            padding: 14px 14px 10px;
+            padding: calc(14px + env(safe-area-inset-top, 0px)) 14px 10px;
             border-bottom: 1px solid var(--border-color);
             display: flex;
             flex-direction: column;
@@ -327,7 +338,7 @@
             overflow: hidden;
         }
         .chat-header {
-            padding: 10px 16px;
+            padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
             background: var(--primary-color);
             color: white;
             display: flex; align-items: center; justify-content: space-between;
@@ -399,7 +410,7 @@
         .call-window { width: 100%; height: 100%; display: flex; flex-direction: column; color: #fff; }
         .call-window-header {
             display: flex; align-items: center; justify-content: space-between;
-            padding: 14px 18px; flex-shrink: 0; background: rgba(0,0,0,0.25);
+            padding: calc(14px + env(safe-area-inset-top, 0px)) 18px 14px; flex-shrink: 0; background: rgba(0,0,0,0.25);
         }
         .call-window-peer-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
         .call-window-avatar {
@@ -458,7 +469,7 @@
         }
         .call-window-controls {
             display: flex; align-items: center; justify-content: center;
-            gap: 14px; padding: 18px; flex-wrap: wrap; flex-shrink: 0; background: rgba(0,0,0,0.25);
+            gap: 14px; padding: 18px 18px calc(18px + env(safe-area-inset-bottom, 0px)); flex-wrap: wrap; flex-shrink: 0; background: rgba(0,0,0,0.25);
         }
         .call-ctrl-btn {
             width: 54px; height: 54px; border-radius: 50%;
@@ -629,7 +640,7 @@
         /* Input area */
         .chat-input-area {
             display: flex; align-items: flex-end; gap: 7px;
-            padding: 8px 10px; background: var(--card-bg);
+            padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px)); background: var(--card-bg);
             border-top: 1px solid var(--border-color); flex-shrink: 0;
         }
         .chat-attach-btn {
@@ -878,7 +889,7 @@
     <div class="sidebar" id="sidebar">
         <div class="sidebar-header">
             <div class="sidebar-title-row">
-                <div class="sidebar-title">🔐 Scryptor <span class="badge">v2.3</span></div>
+                <div class="sidebar-title">🔐 Scryptor <span class="badge">v2.3.1</span></div>
                 <div class="sidebar-actions">
                     <button class="icon-btn" id="btnAddContactBtn" title="Добавить контакт">➕</button>
                     <button class="icon-btn" id="btnSettingsBtn" title="Настройки">⚙️</button>
@@ -1024,7 +1035,7 @@
         </div>
 
         <!-- Connect panel (shown when contact selected but offline) -->
-        <div id="connectPanel" style="display:none; padding:20px; text-align:center; border-top: 1px solid var(--border-color); background: var(--card-bg); flex-shrink:0;">
+        <div id="connectPanel" style="display:none; padding:20px 20px calc(20px + env(safe-area-inset-bottom, 0px)); text-align:center; border-top: 1px solid var(--border-color); background: var(--card-bg); flex-shrink:0;">
             <div id="connectionLog"></div>
             <button class="btn btn-primary" id="btnConnect" style="margin-top:8px;">🔗 Подключиться</button>
         </div>
